@@ -671,6 +671,11 @@ def compose_recipe(
         if control.get("action_steps") == previous_horizon:
             control["action_steps"] = model.model.action_horizon
         robot_client_config["control"] = control
+    if robot_client_config is not None:
+        model_prompt = (model.model.load_kwargs or {}).get("default_prompt")
+        if isinstance(model_prompt, str) and model_prompt.strip():
+            robot_client_config = dict(robot_client_config)
+            robot_client_config["default_prompt"] = model_prompt.strip()
     robot_client = robot.robot.client.model_copy(
         update={"host": "robot", "config": robot_client_config}
     )

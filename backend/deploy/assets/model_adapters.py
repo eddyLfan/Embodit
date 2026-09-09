@@ -211,10 +211,18 @@ class OpenPIAdapter:
         image_preprocessing: dict[str, Any] | None = None,
         norm_stats_asset_id: str | None = None,
         clamp_astribot_gripper_min_to_zero: bool = False,
+        astribot_gripper_zero_tolerance: float = 1.0,
         **policy_kwargs: Any,
     ) -> None:
         if not isinstance(clamp_astribot_gripper_min_to_zero, bool):
             raise ValueError("clamp_astribot_gripper_min_to_zero 必须是布尔值")
+        import math
+        if (isinstance(astribot_gripper_zero_tolerance, bool)
+            or not isinstance(astribot_gripper_zero_tolerance, (int, float))
+            or not math.isfinite(astribot_gripper_zero_tolerance)
+            or not 0 < astribot_gripper_zero_tolerance <= 1.0):
+            raise ValueError("astribot_gripper_zero_tolerance must be in (0, 1] raw gripper units")
+        self.astribot_gripper_zero_tolerance = float(astribot_gripper_zero_tolerance)
         self.clamp_astribot_gripper_min_to_zero = clamp_astribot_gripper_min_to_zero
         _add_source_path(source_path)
         from openpi.policies import policy_config
@@ -269,6 +277,7 @@ class OpenPIAdapter:
             "norm_stats_asset_id": norm_stats_asset_id,
             **(getattr(self.policy, "metadata", None) or {}),
             "clamp_astribot_gripper_min_to_zero": clamp_astribot_gripper_min_to_zero,
+            "astribot_gripper_zero_tolerance": self.astribot_gripper_zero_tolerance,
         }
 
     @staticmethod
@@ -325,7 +334,12 @@ class OpenPIAdapter:
                 raise ValueError("模型动作包含 NaN 或 Inf，拒绝在夹爪归零中隐藏无效值")
             # Absolute gripper commands only. Negative arm joint angles remain
             # untouched; upper bounds and step limits stay with robot safety.
-            actions[:, [7, 15]] = np.maximum(actions[:, [7, 15]], 0)
+            grippers = actions[:, [7, 15]]
+            tolerance = getattr(self, "astribot_gripper_zero_tolerance", 1.0)
+            # Large negatives stay visible to robot safety; do not hide them.
+            actions[:, [7, 15]] = np.where(
+                (grippers >= -tolerance) & (grippers < 0), 0, grippers
+            )
         return actions
 
 

@@ -1189,3 +1189,62 @@ class Adapter:
     status = json.loads((tmp_path / "status.json").read_text(encoding="utf-8"))
     assert status["status"] == "fault"
     assert "watchdog_timeout_s" in status["error"]
+
+
+def test_adapter_dry_run_clears_rejections_after_safe_chunk(
+    tmp_path, model_server, monkeypatch
+) -> None:
+    monkeypatch.setattr(ModelHandler, "actions", [[0, 0, 101], [0, 0, 101]])
+    module_path = tmp_path / "safety_observer.py"
+    module_path.write_text(
+        """
+class Adapter:
+    def __init__(self, config): pass
+    def start_observation(self): pass
+    def observe(self): return {'state': [0.0, 0.0, 0.0]}
+    def apply_action(self, row): raise AssertionError('Dry Run applied an action')
+    def stop_observation(self): pass
+""".strip(),
+        encoding="utf-8",
+    )
+    config = runtime_config(tmp_path, model_server)
+    config["dry_run_observation_source"] = "adapter"
+    config.pop("dry_run_observations")
+    config["adapter"] = {
+        "entrypoint": "safety_observer:Adapter",
+        "source_path": str(tmp_path),
+    }
+    config["control"]["dry_run_rate_hz"] = 100
+    config_path = tmp_path / "safety-client.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    environment = {**os.environ, "EMBODIT_DEPLOYMENT_MODE": "dry_run"}
+    process = subprocess.Popen([sys.executable, str(ASSET_PATH), "--config", str(config_path)], env=environment)
+    try:
+        deadline = time.monotonic() + 5
+        status = None
+        while time.monotonic() < deadline:
+            if (tmp_path / "status.json").exists():
+                status = json.loads((tmp_path / "status.json").read_text(encoding="utf-8"))
+                if status.get("samples", 0) >= 2 and status.get("safetyPassed") is False:
+                    break
+            time.sleep(0.02)
+        assert status is not None
+        assert status["status"] == "ready"
+        assert status["safetyPassed"] is False
+        assert status["safetyRejections"] >= 1
+        assert "101" in status["safetyError"]
+        assert process.poll() is None
+        monkeypatch.setattr(ModelHandler, "actions", [[0, 0, 0], [0, 0, 0]])
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = json.loads((tmp_path / "status.json").read_text())
+            if status.get("safetyPassed") and status.get("safetyRejections") == 0:
+                break
+            time.sleep(.02)
+        assert status["safetyPassed"] is True
+        assert status["safetyRejections"] == 0
+        assert status["safetyError"] is None
+        assert status["hardwareActive"] is False
+    finally:
+        process.terminate()
+        assert process.wait(timeout=5) == 0

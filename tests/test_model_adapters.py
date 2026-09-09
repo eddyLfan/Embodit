@@ -226,3 +226,34 @@ def test_starvla_adapter_uses_official_policy_wrapper(monkeypatch) -> None:
     adapter.load("/root/checkpoints/starvla", default_prompt="pick cube")
     actions = adapter.predict({"joint_state": [0.0, 1.0]})
     assert actions.tolist() == [[0.2, 0.3]]
+
+
+def test_openpi_gripper_zeroing_is_bounded_and_preserves_safety():
+    import pytest
+    from deploy.assets.python_robot_client import validate_action, ActionSafetyError
+    raw = np.zeros((4, 16))
+    raw[:, 0] = -0.3
+    raw[:, 7] = [-1.0, -0.77, -0.001, 0.2]
+    raw[:, 15] = [-1.001, 101.0, 0.0, 50.0]
+    adapter = OpenPIAdapter()
+    adapter.policy = SimpleNamespace(infer=lambda obs: {"actions": raw})
+    adapter.observation_map = None
+    adapter.image_preprocessing = None
+    adapter.clamp_astribot_gripper_min_to_zero = True
+    adapter.astribot_gripper_zero_tolerance = 1.0
+    result = adapter.predict({})
+    np.testing.assert_array_equal(result[:, 7], [0, 0, 0, .2])
+    np.testing.assert_array_equal(result[:, 15], raw[:, 15])
+    np.testing.assert_array_equal(result[:, 0], raw[:, 0])
+    assert raw[0, 7] == -1.0
+    config = {"width":16,"horizon":1,"minimum":[-3]*16,"maximum":[3]*16,"max_step":[.2]*16,"numerical_tolerance":[0]*16}
+    for i in (7,15):
+        config["minimum"][i]=0; config["maximum"][i]=100; config["max_step"][i]=100; config["numerical_tolerance"][i]=.5
+    for row in result[:2]:
+        with pytest.raises(ActionSafetyError): validate_action([row.tolist()],config,row.tolist())
+    safe = np.zeros(16); safe[0]=4
+    with pytest.raises(ActionSafetyError): validate_action([safe.tolist()],config,[0]*16)
+    safe[0]=.3
+    with pytest.raises(ActionSafetyError): validate_action([safe.tolist()],config,[0]*16)
+    raw[0,7] = np.nan
+    with pytest.raises(ValueError): adapter.predict({})

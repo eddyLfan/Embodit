@@ -17,6 +17,9 @@ TASKS = {
     "pick_cup_rack_drawer3": "open the middle green drawer, take the purple cup from the higher left fork of the rack, put it into the drawer, and close the drawer",
     "stand_stick": "insert the blue stick into the center hole of the 7x7 pegboard on the right",
 }
+RETRAIN_TASKS = {'restore_different_colour_sticks2': 'remove the blue, red, and green sticks arranged in a backslash pattern from the pegboard and place them on the right', 'separate_pockets2': 'separate the stacked blue, yellow, and green pouches so they lie side by side', 'rack_transfer_bimanual2': 'take the blue cup from the higher right fork of the rack with the right hand, hand it to the left hand, and hang it on the higher left fork', 'classify_blue_block': 'from the mixed blue, pink, yellow, and green blocks, pick out all the blue blocks and put them into the plate on the right', 'cups_cover_blocks_restore3': 'Cover the three blocks with cups from right to left, then return the cups to their original positions one by one from left to right.'}
+TASKS.update(RETRAIN_TASKS)
+
 OBSERVATION_MAP = {
     "image": "observation/image",
     "wrist_image": "observation/wrist_image",
@@ -64,6 +67,10 @@ def decode_image(value, name):
 def task_assets(task):
     if task not in TASKS:
         raise ValueError(f"Unknown Astribot task: {task}; choose from {list(TASKS)}")
+    if task in RETRAIN_TASKS:
+        return (ROOT / "deploy/embodit/retrain_v1" / task / "lingbotvla_cli.yaml",
+                ROOT / "assets/norm_stats" / f"astribot_retrain_v1_{task}.json",
+                ROOT / "weights/Qwen3-VL-4B-Instruct")
     return (ROOT / "deploy/embodit/tasks" / task / "lingbotvla_cli.yaml",
             ROOT / "assets/norm_stats" / f"astribot_{task}.json",
             ROOT / "weights/Qwen3-VL-4B-Instruct")

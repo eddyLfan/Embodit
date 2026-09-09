@@ -1055,6 +1055,11 @@ def run(config: dict[str, Any]) -> None:
                     safety_error = str(error)
                     last_safety_error = safety_error
                     safety_rejections += 1
+                else:
+                    # A complete safe chunk clears the current rejection streak.
+                    # Later unsafe chunks still block Live immediately.
+                    safety_rejections = 0
+                    last_safety_error = None
                 samples += 1
                 status.write(
                     "ready",
