@@ -378,15 +378,20 @@
       robot.robot.client.config = { ...(robot.robot.client.config || {}), task_prompt: taskPrompt };
     }
     applySchedulerFormToRobot(robot);
+    const model = deploymentConfig('model');
+    const requestedId = $('#deploymentId').value.trim();
+    const generatedId = `${robot.config_id}--${model.config_id}`;
     const result = await api('/api/deploy/compose', {
       method: 'POST',
       body: JSON.stringify({
         robot,
-        model: deploymentConfig('model'),
-        deployment_id: $('#deploymentId').value.trim() || null,
+        model,
+        // Let the backend bound automatically composed IDs to its 64-character limit.
+        deployment_id: requestedId === generatedId ? null : (requestedId || null),
         name: $('#deploymentName').value.trim() || null,
       }),
     });
+    $('#deploymentId').value = result.recipe.deployment_id;
     $('#deploymentRecipe').value = JSON.stringify(result.recipe, null, 2);
     renderDeploymentHosts(result.recipe);
     return result.recipe;
@@ -469,10 +474,11 @@
     ]);
     writeDeploymentConfig('robot', robot);
     writeDeploymentConfig('model', model);
-    configureDeploymentPrompts(robot);
+    configureDeploymentPrompts(robot, model);
     configureDeploymentScheduler(robot, model);
     syncDeploymentCompositionIdentity();
     await refreshDeploymentComposition(false);
+    setDeploymentResult({ modelConfigId: model.config_id }, t('deployReady'));
     state.deploymentConfigsReady = true;
     // A concurrent workspace/session refresh may have attached a live
     // orchestration while config I/O was in flight. Never overwrite that
@@ -499,23 +505,31 @@
     const model = await selectedDeploymentConfig('model');
     const robot = deploymentConfig('robot');
     writeDeploymentConfig('model', model);
+    configureDeploymentPrompts(robot, model);
     configureDeploymentScheduler(robot, model);
     syncDeploymentCompositionIdentity();
     await refreshDeploymentComposition(false);
+    setDeploymentResult({ modelConfigId: model.config_id }, t('deployReady'));
     state.deploymentConfigsReady = true;
     syncDeploymentButtons(true, state.deploymentSnapshot);
   }
 
-  function configureDeploymentPrompts(robot) {
+  function configureDeploymentPrompts(robot, model = null) {
     const config = robot?.robot?.client?.config || {};
+    const modelPrompt = model?.model?.load_kwargs?.default_prompt;
+    const defaultPrompt = typeof modelPrompt === 'string' && modelPrompt.trim() ? modelPrompt.trim() : config.default_prompt;
     const prompts = Array.from(new Set([
+      defaultPrompt,
       ...(Array.isArray(config.task_prompts) ? config.task_prompts : []),
       config.default_prompt,
     ].filter((value) => typeof value === 'string' && value.trim()).map((value) => value.trim())));
     const list = $('#deploymentTaskPromptOptions');
     if (list) list.innerHTML = prompts.map((prompt) => `<option value="${escapeAttr(prompt)}"></option>`).join('');
     const input = $('#deploymentTaskPrompt');
-    if (input && (!input.value.trim() || !state.deploymentSessionId)) input.value = config.default_prompt || prompts[0] || '';
+    if (input) {
+      input.value = defaultPrompt || prompts[0] || '';
+      state.deploymentPromptPending = true;
+    }
     const hint = $('#deploymentPromptHint');
     if (hint) hint.textContent = prompts.length
       ? t('deployPromptCount', { n: prompts.length })
@@ -1425,6 +1439,7 @@
   }
 
   function onDeploymentPromptInput() {
+    state.deploymentPromptPending = true;
     const button = $('#applyDeploymentPrompt');
     if (button) button.disabled = !state.deploymentSessionId || !$('#deploymentTaskPrompt')?.value.trim();
     if (!state.deploymentSessionId) refreshDeploymentComposition(false).catch(() => {});
@@ -2080,7 +2095,13 @@
     state.deploymentRuntimeKind = 'recipe';
     const observedPrompt = snapshot.modelIo?.input?.prompt;
     const promptInput = $('#deploymentTaskPrompt');
-    if (observedPrompt && promptInput && document.activeElement !== promptInput) promptInput.value = observedPrompt;
+    const selectedModelId = $('#deploymentModelSelect')?.value;
+    if (observedPrompt && promptInput && document.activeElement !== promptInput
+        && selectedModelId === snapshot.modelConfigId
+        && (!state.deploymentPromptPending || observedPrompt === promptInput.value.trim())) {
+      promptInput.value = observedPrompt;
+      state.deploymentPromptPending = false;
+    }
     syncDeploymentButtons(!['disconnected', 'stopped', 'fault'].includes(snapshot.state), snapshot);
     const robotPrecheck = latestDeploymentStep(snapshot, 'robot_precheck');
     const robotLinked = Boolean(snapshot.components?.tunnel?.active || snapshot.components?.ros?.active || snapshot.components?.client?.active);
@@ -2159,7 +2180,7 @@
     if (snapshot.livePreview || state.deploymentPreviewRenderKey === null) {
       renderDeploymentLivePreview(snapshot.livePreview, snapshot.modelIo?.input);
     }
-    renderDeploymentModelIo(snapshot.modelIo, snapshot.dryRunSafety, snapshot.trajectoryHistory, snapshot.runtimeTiming);
+    renderDeploymentModelIo(snapshot.modelIo, snapshot.dryRunSafety, snapshot.trajectoryHistory, snapshot.runtimeTiming, snapshot.clientRuntime);
     refreshDeploymentExecutionLog(false);
     const output = $('#deploymentResult');
     if (output) output.textContent = JSON.stringify({
@@ -2529,7 +2550,7 @@
       .slice(-512);
     return true;
   }
-  function renderDeploymentModelIo(modelIo, dryRunSafety = null, trajectoryHistory = null, runtimeTiming = null) {
+  function renderDeploymentModelIo(modelIo, dryRunSafety = null, trajectoryHistory = null, runtimeTiming = null, clientRuntime = null) {
     const placeholder = $('#deploymentModelIoPlaceholder');
     const container = $('#deploymentModelIo');
     const outputSection = $('#deploymentModelOutputSection');
@@ -2580,15 +2601,22 @@
       ? `${t('deployInference')} ${Number(output.inferenceLatencyMs).toFixed(1)} ms`
       : t('deployModelActionOutput');
     const pipeline = output.pipeline || {};
+    const currentSafety = clientRuntime?.mode === 'live'
+      ? { passed: clientRuntime.safetyPassed, error: clientRuntime.safetyError }
+      : dryRunSafety;
     const timingParts = [
+      Number.isFinite(pipeline.serverInferenceMs) ? `${t('deployModelCompute')} ${pipeline.serverInferenceMs.toFixed(1)} ms` : '',
+      Number.isFinite(pipeline.networkAndProtocolMs) ? `${t('deployTransport')} ${pipeline.networkAndProtocolMs.toFixed(1)} ms` : '',
+      Number.isFinite(runtimeTiming?.inferenceWaitMs) ? `${t('deployActionWait')} ${runtimeTiming.inferenceWaitMs.toFixed(1)} ms` : '',
       Number.isFinite(Number(pipeline.observationMs)) ? `${t('deployObservation')} ${Number(pipeline.observationMs).toFixed(1)} ms` : '',
       Number.isFinite(Number(pipeline.requestSerializationMs)) ? `${t('deployEncoding')} ${Number(pipeline.requestSerializationMs).toFixed(1)} ms` : '',
       Number.isFinite(Number(runtimeTiming?.scheduleLagMeanMs)) ? `${t('deployScheduleJitter')} ${Number(runtimeTiming.scheduleLagMeanMs).toFixed(1)} ms` : '',
     ].filter(Boolean);
     const detailedLatency = `${latencyText}${timingParts.length ? ` · ${timingParts.join(' · ')}` : ''}`;
-    $('#deploymentOutputMeta').textContent = dryRunSafety?.passed === false
-      ? `${detailedLatency} · ${t('deployActionValidationFailed')}`
+    $('#deploymentOutputMeta').textContent = currentSafety?.passed === false
+      ? `${detailedLatency} · ${t('deployActionValidationFailed')}: ${currentSafety.error || ''}`
       : detailedLatency;
+    $('#deploymentOutputMeta').classList.toggle('has-error', currentSafety?.passed === false);
     renderDeploymentActionTrajectory(action, chunk, trajectoryHistory, runtimeTiming);
     if (rebuildModelIoDom && $('#deploymentActionGrid')) {
       $('#deploymentActionGrid').innerHTML = width

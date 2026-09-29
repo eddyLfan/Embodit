@@ -1,0 +1,10 @@
+{
+  "kind": "model",
+  "config_id": "my-model",
+  "entrypoint": "my_vla:MyVLA",
+  "checkpoint": "/path/to/checkpoint",
+  "python_executable": "/path/to/model-env/bin/python",
+  "source_path": "/path/to/model/project",
+  "action_horizon": 25,
+  "prompt": "perform the task"
+}

@@ -1,0 +1,20 @@
+# Inference-only environment matched to the Astribot training runtime.
+# Install torch/torchvision/torchaudio from the CUDA 12.1 PyTorch index first.
+accelerate==1.14.0
+diffusers==0.30.3
+draccus==0.8.0
+einops==0.8.2
+huggingface-hub==0.36.2
+json-numpy==2.1.1
+numpy==1.26.4
+peft==0.11.1
+Pillow==12.3.0
+protobuf==3.20.3
+requests==2.28.1
+rich==15.0.0
+safetensors==0.8.0
+sentencepiece==0.1.99
+tensorflow==2.15.0
+timm==0.9.10
+tokenizers==0.19.1
+transformers @ git+https://github.com/moojink/transformers-openvla-oft.git@bc339d9ad707454c0c115970db43c260067c61ab

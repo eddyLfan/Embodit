@@ -1,5 +1,9 @@
 # Robot Deployment Guide
 
+> Same-host model and robot clients now connect directly. SSH forwarding below applies to separate hosts; concise SDK configs require no ROS.
+
+[工作台最小配置与测试流程 / Quick start](quickstart.md)
+
 **English** · [中文](README.zh-CN.md)
 
 This guide covers model, robot, and safety integration. Embodit provides software integration paths and automated regression coverage, but that is not evidence that a particular robot, model, or checkpoint is safe or validated. Commission every device in a controlled environment and explicitly verify its SDK/ROS interfaces, units, joint order, limits, lifecycle operations, and failure behavior.
@@ -138,29 +142,7 @@ export MODEL_SSH_PASSWORD='<model-password>'
 
 ### 2.4 Mode D: Embodit, robot, and model fully colocated
 
-Both Config `host` objects use `connection: local`, `address: 127.0.0.1`, the same local user, and no `auth`.
-
-The current release still reaches Model Runner through an SSH local-forward. Therefore:
-
-1. enable an OpenSSH server on the local machine;
-2. use different values for Robot Config `tunnel.local_port` and Model Config `endpoint.port`, for example `8001` and `8000`;
-3. verify that Embodit, GPU inference, ROS, and Robot Client cannot starve one another of critical resources.
-
-Example Mode D ports:
-
-Robot Config:
-
-```json
-{"tunnel":{"local_bind":"127.0.0.1","local_port":8001}}
-```
-
-Model Config:
-
-```json
-{"endpoint":{"bind":"127.0.0.1","port":8000}}
-```
-
-If the device has limited resources, prefer Mode A and move inference to a separate GPU host.
+The robot client connects directly to the local model HTTP endpoint. No SSH tunnel or local SSH server is needed. Omit `host` in concise configs, or use `connection: local` explicitly. The tunnel port is unused and may equal the model port. SDK-only robots do not require ROS; see the minimal configuration guide.
 
 ### 2.5 Requirements shared by all modes
 

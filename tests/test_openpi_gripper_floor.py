@@ -19,13 +19,15 @@ def adapter_for(actions, enabled=True):
 
 def test_only_negative_grippers_are_zeroed_without_mutating_policy_output():
     original = np.full((50, 16), -0.25, dtype=np.float64)
-    original[0, 7], original[0, 15] = -1.00905, -0.638989
+    original[0, 7], original[0, 15] = -1.0, -0.638989
     original[1, 7], original[1, 15] = 101.0, 34.0
+    original[2, 7] = -1.00905
     untouched = original.copy()
     result = adapter_for(original).predict({})
     assert result[0, 7] == result[0, 15] == 0
     assert result[1, 7] == 101.0  # still reaches the independent upper-limit gate
     assert result[1, 15] == 34.0
+    assert result[2, 7] == -1.00905
     arm_indices = [i for i in range(16) if i not in (7, 15)]
     np.testing.assert_array_equal(result[:, arm_indices], original[:, arm_indices])
     np.testing.assert_array_equal(original, untouched)

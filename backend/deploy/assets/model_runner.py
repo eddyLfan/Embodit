@@ -112,7 +112,7 @@ class ModelProvider:
             raise TypeError("加载结果必须实现 predict(observations) 或自身可调用")
         self.ready = True
 
-    def predict(self, observations: dict[str, Any]) -> dict[str, Any]:
+    def predict(self, observations: dict[str, Any], *, context: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self.ready:
             raise RuntimeError(self.error or "模型尚未就绪")
         method_name = self.config.get("predict_method", "predict")
@@ -120,8 +120,11 @@ class ModelProvider:
         if not callable(predictor):
             predictor = self.model
         with self.lock:
+            context_setter = getattr(self.model, "set_inference_context", None)
+            if callable(context_setter):
+                context_setter(context)
             output = predictor(observations, **(self.config.get("predict_kwargs") or {}))
-        converted = jsonable(output)
+            converted = jsonable(output)
         if isinstance(converted, dict) and "action" in converted:
             return converted
         if isinstance(converted, dict) and "values" in converted:
@@ -192,7 +195,11 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
             if protocol_version != 2:
                 raise ValueError("请求 protocolVersion 必须是 2")
             started = time.perf_counter()
-            result = self.server.provider.predict(decode_observation(request["observations"]))
+            observations = decode_observation(request["observations"])
+            if "context" in request:
+                result = self.server.provider.predict(observations, context=request["context"])
+            else:
+                result = self.server.provider.predict(observations)
             server_inference_ms = (time.perf_counter() - started) * 1000
             result = {
                 **result,

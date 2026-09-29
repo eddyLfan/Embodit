@@ -584,6 +584,8 @@ class DeploymentOrchestration:
         if len(normalized_prompt) > 2000:
             raise ValueError("任务 Prompt 不能超过 2000 个字符")
         client_config = dict(self.recipe.robot.client.config or {})
+        if str(client_config.get("task_prompt") or client_config.get("default_prompt") or "").strip() != normalized_prompt:
+            self.dry_run_safety = None
         client_config["task_prompt"] = normalized_prompt
         self.recipe.robot.client.config = client_config
         self._invalidate_arm_unlocked()
@@ -688,6 +690,8 @@ class DeploymentOrchestration:
     def update_task_prompt(self, task_prompt: str) -> dict[str, Any]:
         """Switch prompts through the adapter's runtime control channel."""
         with self._lock:
+            if self.state not in {OrchestrationState.MODEL_READY, OrchestrationState.ROBOT_READY, OrchestrationState.DRY_RUN, OrchestrationState.RUNNING}:
+                raise ValueError("当前部署状态不能切换 Prompt")
             previous_state = self.state
             previous_mode = self.mode
             previous_config = json.loads(json.dumps(self.recipe.robot.client.config or {}))
@@ -840,6 +844,7 @@ class DeploymentOrchestration:
         client_config = client.get("config") if isinstance(client, dict) else None
         if isinstance(client_config, dict):
             client_config.pop("task_prompt", None)
+            client_config.pop("default_prompt", None)
             action = client_config.get("action")
             if isinstance(action, dict):
                 action.pop("horizon", None)
@@ -901,7 +906,13 @@ class DeploymentOrchestration:
             previous_prompt = str(
                 (self.recipe.robot.client.config or {}).get("task_prompt") or ""
             ).strip()
-            if previous_prompt:
+            # Preserve a manual prompt only for the same model when the caller
+            # supplies no replacement prompt. A new task must use its own prompt.
+            if (
+                previous_prompt
+                and (model_config_id is None or model_config_id == previous_model_config_id)
+                and not (replacement.robot.client.config or {}).get("task_prompt")
+            ):
                 next_client_config = dict(replacement.robot.client.config or {})
                 next_client_config["task_prompt"] = previous_prompt
                 replacement.robot.client.config = next_client_config
@@ -1091,7 +1102,7 @@ class DeploymentOrchestration:
             info = json.loads(result.stdout)
             if not info.get("systemctl") or not info.get("systemd_run"):
                 raise RuntimeError(f"主机 {name} 缺少 systemctl/systemd-run")
-            if name == self.robot_host_name and not all(
+            if name == self.robot_host_name and not self._uses_direct_model_connection() and not all(
                 info.get(key) for key in ("ssh", "ssh_keygen", "ssh_keyscan")
             ):
                 raise RuntimeError("本体主机缺少 ssh/ssh-keygen/ssh-keyscan")
@@ -1156,7 +1167,7 @@ class DeploymentOrchestration:
                 )
                 info = json.loads(result.stdout)
                 missing = [key for key in ("systemctl", "systemd_run") if not info.get(key)]
-                if name == self.robot_host_name:
+                if name == self.robot_host_name and not self._uses_direct_model_connection():
                     missing.extend(
                         key for key in ("ssh", "ssh_keygen", "ssh_keyscan") if not info.get(key)
                     )
@@ -1266,7 +1277,7 @@ class DeploymentOrchestration:
                     provider=model.provider,
                 )
 
-        if self.robot_host_name in reachable:
+        if self.robot_host_name in reachable and self.recipe.robot.ros.version != 0:
             ros = self.recipe.robot.ros
             cli = "ros2" if ros.version == 2 else "rosnode"
             try:
@@ -1327,7 +1338,26 @@ class DeploymentOrchestration:
             "note": "预检不会启动模型、ROS、本体或发送动作；启动阶段会重复全部强制 readiness 检查。",
         }
 
+    def _uses_direct_model_connection(self) -> bool:
+        robot = self.recipe.hosts[self.robot_host_name]
+        model = self.recipe.hosts[self.model_host_name]
+        return (robot.connection == model.connection == "local") or self.robot_host_name == self.model_host_name or (
+            robot.connection == model.connection == "ssh"
+            and (robot.address, robot.port, robot.user) == (model.address, model.port, model.user)
+        )
+
+    def _robot_model_endpoint(self) -> str:
+        tunnel = self.recipe.tunnel
+        bind, port = (tunnel.remote_bind, tunnel.remote_port) if self._uses_direct_model_connection() else (tunnel.local_bind, tunnel.local_port)
+        if bind in {"0.0.0.0", "::", "[::]"}:
+            bind = "127.0.0.1"
+        if ":" in bind and not bind.startswith("["):
+            bind = f"[{bind}]"
+        return f"http://{bind}:{port}"
+
     def _ensure_tunnel_credentials(self) -> None:
+        if self._uses_direct_model_connection():
+            return
         # Host homes are cached by preflight, but a model switch deliberately
         # replaces the model runner and invalidates its cache.  Resolve either
         # missing value lazily as well so reconnect/evaluation paths never fail
@@ -1497,6 +1527,9 @@ open(path,'w').write('\n'.join(lines) + '\n'); os.chmod(path,0o600)
         self._wait_health(self.model_runner, health, ros=None)
 
     def _start_tunnel(self) -> None:
+        if self._uses_direct_model_connection():
+            self.components["tunnel"] = {"active": False, "transport": "direct", "host": self.robot_host_name}
+            return
         if not self._tunnel_key or not self._tunnel_known_hosts:
             raise RuntimeError("隧道凭据尚未准备")
         destination = self.recipe.hosts[self.model_host_name]
@@ -1536,13 +1569,15 @@ open(path,'w').write('\n'.join(lines) + '\n'); os.chmod(path,0o600)
         tunnel = self.recipe.tunnel
         health = HealthCheck(
             type="http",
-            url=f"http://{tunnel.local_bind}:{tunnel.local_port}{tunnel.health_path}",
+            url=f"{self._robot_model_endpoint()}{tunnel.health_path}",
             startup_timeout_s=tunnel.startup_timeout_s,
             interval_s=0.5,
         )
         self._wait_health(self.robot_runner, health, ros=None)
 
     def _start_ros(self) -> None:
+        if self.recipe.robot.ros.version == 0:
+            return
         bringup = self.recipe.robot.bringup.model_copy(
             update={
                 "setup": [*self.recipe.robot.ros.setup, *self.recipe.robot.bringup.setup],
@@ -1557,6 +1592,8 @@ open(path,'w').write('\n'.join(lines) + '\n'); os.chmod(path,0o600)
         self.components["ros"] = {"active": True, "unit": unit, "host": self.robot_host_name}
 
     def _wait_ros_readiness(self) -> None:
+        if self.recipe.robot.ros.version == 0:
+            return
         readiness = self.recipe.robot.readiness
         deadline = time.monotonic() + readiness.timeout_s
         last_error = "ROS graph 尚未就绪"
@@ -1819,7 +1856,7 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
             client_config.setdefault(
                 "model",
                 {
-                    "endpoint": f"http://{self.recipe.tunnel.local_bind}:{self.recipe.tunnel.local_port}",
+                    "endpoint": self._robot_model_endpoint(),
                     "infer_path": "/infer",
                     "timeout_s": 10,
                 },
@@ -1854,7 +1891,7 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
             client_config["preview_status_path"] = preview_status_path
             client_config["runtime_control_path"] = runtime_control_path
             client_config["model"] = {
-                "endpoint": f"http://{self.recipe.tunnel.local_bind}:{self.recipe.tunnel.local_port}",
+                "endpoint": self._robot_model_endpoint(),
                 "infer_path": "/infer",
                 "timeout_s": min(600.0, float(configured.startup_timeout_s)),
                 "maximum_response_bytes": 10_000_000,
@@ -2047,6 +2084,10 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
             value.get("safetyPassed"), bool
         ):
             with self._lock:
+                current_prompt = str((self.recipe.robot.client.config or {}).get("task_prompt") or (self.recipe.robot.client.config or {}).get("default_prompt") or "").strip()
+                observed_prompt = str(((value.get("modelIo") or {}).get("input") or {}).get("prompt") or "").strip()
+                if current_prompt and observed_prompt and current_prompt != observed_prompt:
+                    return
                 self.dry_run_safety = {
                     "passed": value["safetyPassed"],
                     "error": value.get("safetyError"),
@@ -2278,53 +2319,65 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
         preview_rate_hz = min(15.0, max(0.5, float(telemetry.get("preview_rate_hz", 8))))
         preview_enabled = self.recipe.robot.client.builtin == "python_adapter"
         preview_interval = 1.0 / preview_rate_hz if preview_enabled else interval
-        monitor_tick = min(0.05, preview_interval) if preview_enabled else interval
-        next_preview_check = time.monotonic()
-        next_component_check = time.monotonic()
-        while not self._stop_requested.is_set() and not self._monitor_stop.wait(monitor_tick):
-            now = time.monotonic()
-            if self.components.get("client", {}).get("active") and now >= next_preview_check:
-                self._refresh_python_adapter_live_preview()
-                next_preview_check += preview_interval
-                if next_preview_check <= now:
-                    next_preview_check = time.monotonic() + preview_interval
-            if self._maintenance.is_set():
-                continue
-            now = time.monotonic()
-            if now < next_component_check:
-                continue
-            next_component_check = now + interval
-            self._poll_managed_components(failures, threshold)
-            self._refresh_python_adapter_model_io()
-            cycle += 1
-            if cycle % 5 == 0 and not self._maintenance.is_set():
-                model_health = self._effective_model_health()
-                if model_health is not None and self.components.get("model", {}).get("active"):
-                    self._wait_health(
-                        self.model_runner,
-                        model_health.model_copy(update={"startup_timeout_s": 5.0, "interval_s": 0.5}),
-                        ros=None,
-                    )
-                tunnel = self.recipe.tunnel
-                if self.components.get("tunnel", {}).get("active"):
-                    self._wait_health(
-                        self.robot_runner,
-                        HealthCheck(
-                            type="http",
-                            url=f"http://{tunnel.local_bind}:{tunnel.local_port}{tunnel.health_path}",
-                            startup_timeout_s=5,
-                            interval_s=0.5,
-                        ),
-                        ros=None,
-                    )
-                client_health = self.recipe.robot.client.health
-                if client_health is not None and self.components.get("client", {}).get("active"):
-                    self._wait_health(
-                        self.robot_runner,
-                        client_health.model_copy(update={"startup_timeout_s": 5.0, "interval_s": 0.5}),
-                        ros=self.recipe.robot.ros,
-                    )
-            self.updated_ns = time.time_ns()
+        preview_stop = threading.Event()
+
+        def preview_loop() -> None:
+            last_error = None
+            while not preview_stop.is_set() and not self._stop_requested.is_set() and not self._monitor_stop.is_set():
+                started = time.monotonic()
+                try:
+                    if self.components.get("client", {}).get("active") and not self._maintenance.is_set():
+                        self._refresh_python_adapter_live_preview()
+                    last_error = None
+                except Exception as error:  # Preview failure must not block component supervision.
+                    if str(error) != last_error:
+                        self._record("preview_unavailable", reason=str(error))
+                        last_error = str(error)
+                preview_stop.wait(max(0.01, preview_interval - (time.monotonic() - started)))
+
+        preview_thread = threading.Thread(target=preview_loop, name="embodit-preview", daemon=True) if preview_enabled else None
+        if preview_thread is not None:
+            preview_thread.start()
+        try:
+            while not self._stop_requested.is_set() and not self._monitor_stop.wait(interval):
+                if self._maintenance.is_set():
+                    continue
+                self._poll_managed_components(failures, threshold)
+                self._refresh_python_adapter_model_io()
+                cycle += 1
+                if cycle % 5 == 0 and not self._maintenance.is_set():
+                    model_health = self._effective_model_health()
+                    if model_health is not None and self.components.get("model", {}).get("active"):
+                        self._wait_health(
+                            self.model_runner,
+                            model_health.model_copy(update={"startup_timeout_s": 5.0, "interval_s": 0.5}),
+                            ros=None,
+                        )
+                    tunnel = self.recipe.tunnel
+                    if self.components.get("tunnel", {}).get("active"):
+                        self._wait_health(
+                            self.robot_runner,
+                            HealthCheck(
+                                type="http",
+                                url=f"{self._robot_model_endpoint()}{tunnel.health_path}",
+                                startup_timeout_s=5,
+                                interval_s=0.5,
+                            ),
+                            ros=None,
+                        )
+                    client_health = self.recipe.robot.client.health
+                    if client_health is not None and self.components.get("client", {}).get("active"):
+                        self._wait_health(
+                            self.robot_runner,
+                            client_health.model_copy(update={"startup_timeout_s": 5.0, "interval_s": 0.5}),
+                            ros=self.recipe.robot.ros,
+                        )
+                self.updated_ns = time.time_ns()
+        finally:
+            preview_stop.set()
+            if preview_thread is not None:
+                preview_thread.join(timeout=6)
+
 
     def _poll_managed_components(self, failures: dict[str, int], threshold: int) -> None:
         for component in self.COMPONENTS:
@@ -2378,18 +2431,18 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 f"SubState={substate}, Result={result}, 连续 {threshold} 次）"
             )
 
+    def _require_safe_dry_run(self) -> None:
+        safety = self.dry_run_safety
+        if self.recipe.robot.client.builtin == "python_adapter" and safety is None:
+            raise ValueError("等待当前任务的 Dry Run 动作校验结果")
+        if safety is not None and (not safety.get("passed") or int(safety.get("rejections") or 0) > 0):
+            raise ValueError("最近一次 Dry Run 动作校验未通过：" + str(safety.get("error") or "未知安全错误"))
+
     def arm_challenge(self) -> dict[str, Any]:
         with self._lock:
             if self.state != OrchestrationState.DRY_RUN or self.mode != "dry_run":
                 raise ValueError("只有已就绪的 Dry Run 部署可以切换 Live")
-            if self.dry_run_safety is not None and (
-                not self.dry_run_safety.get("passed")
-                or int(self.dry_run_safety.get("rejections") or 0) > 0
-            ):
-                raise ValueError(
-                    "最近一次 Dry Run 动作校验未通过："
-                    + str(self.dry_run_safety.get("error") or "未知安全错误")
-                )
+            self._require_safe_dry_run()
             self._arm_token = secrets.token_hex(3).upper()
             self._arm_expires_ns = time.monotonic_ns() + 60_000_000_000
             phrase = f"LIVE {self.recipe.deployment_id} {self._arm_token}"
@@ -2403,14 +2456,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 raise ValueError("Live 确认短语无效或已过期")
             if self.state != OrchestrationState.DRY_RUN or self.mode != "dry_run":
                 raise ValueError("部署当前不处于 Dry Run")
-            if self.dry_run_safety is not None and (
-                not self.dry_run_safety.get("passed")
-                or int(self.dry_run_safety.get("rejections") or 0) > 0
-            ):
-                raise ValueError(
-                    "最近一次 Dry Run 动作校验未通过："
-                    + str(self.dry_run_safety.get("error") or "未知安全错误")
-                )
+            self._require_safe_dry_run()
             previous_state = self.state
             previous_mode = self.mode
             previous_config = json.loads(json.dumps(self.recipe.robot.client.config or {}))
@@ -3537,7 +3583,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
             )
             if trajectory_max_points is not None and isinstance(trajectory_history, dict):
                 if trajectory_max_points < 2:
-                    raise ValueError("trajectory_max_points must be at least 2 or None")
+                    trajectory_max_points = 2
                 for key in ("state", "planned", "executed"):
                     points = trajectory_history.get(key)
                     if not isinstance(points, list) or len(points) <= trajectory_max_points:
@@ -3650,6 +3696,8 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 "protocolVersion": 2,
                 "deploymentId": self.recipe.deployment_id,
                 "mode": "offline_evaluation",
+                "sequence": 0,
+                "context": {"episode_id": uuid.uuid4().hex, "sequence": 0, "captured_monotonic_ns": time.monotonic_ns()},
                 "capturedMonotonicNs": time.monotonic_ns(),
                 "observations": observations,
             },

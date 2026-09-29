@@ -1,0 +1,14 @@
+[
+  {
+    "name": "openpi",
+    "upstream_revision": "15a9616a00943ada6c20a0f158e3adb39df2ccac",
+    "integration_revision": "512a27906aa91905426e33f2fca8717beb98cf21",
+    "distribution": "source snapshot with Embodit integration"
+  },
+  {
+    "name": "openvla-oft",
+    "upstream_revision": "e4287e94541f459edc4feabc4e181f537cd569a8",
+    "integration_revision": "9c0ae38d2199e1cbc52127ddfb6772e75e20b848",
+    "distribution": "source snapshot with Embodit integration"
+  }
+]

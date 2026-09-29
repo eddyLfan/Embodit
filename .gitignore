@@ -45,6 +45,9 @@ labels.jsonl
 /data/
 /outputs/
 
+# Local custom VLA (not part of the tracked third_party models)
+/third_party/models/geomem-vla/
+
 # Model weights and generated experiment artifacts
 *.pt
 *.pth
@@ -58,3 +61,6 @@ checkpoints/*
 # Sensitive state migrated from early releases
 /service.url
 /config/token
+
+# Private experiment launcher (kept on the workstation)
+/visualize_geomem.sh

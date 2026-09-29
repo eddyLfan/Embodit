@@ -1,0 +1,32 @@
+{
+  "kind": "robot",
+  "config_id": "my-robot",
+  "adapter": {
+    "entrypoint": "my_robot:Adapter",
+    "source_path": "/path/to/robot/project"
+  },
+  "action": {
+    "width": 3,
+    "baseline_observation": "observation/state",
+    "minimum": [
+      -2,
+      -2,
+      0
+    ],
+    "maximum": [
+      2,
+      2,
+      100
+    ],
+    "max_step": [
+      0.1,
+      0.1,
+      5
+    ]
+  },
+  "control": {
+    "rate_hz": 30,
+    "action_steps": 10,
+    "inference_mode": "asynchronous"
+  }
+}

@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -583,12 +584,12 @@ def align_async_action_chunk(
         raise ValueError("异步动作 elapsed_steps 必须是非负整数")
     if isinstance(maximum_steps, bool) or not isinstance(maximum_steps, int) or maximum_steps <= 0:
         raise ValueError("异步动作 maximum_steps 必须是正整数")
-    available = min(len(actions), maximum_steps)
+    available = len(actions)
     if elapsed_steps >= available:
         raise RuntimeError(
             f"异步推理返回时整段动作已过期：elapsed_steps={elapsed_steps}, available={available}"
         )
-    return [list(row) for row in actions[elapsed_steps:available]]
+    return [list(row) for row in actions[elapsed_steps:min(available, elapsed_steps + maximum_steps)]]
 
 
 def resolve_runtime_action_scheduler(
@@ -713,17 +714,21 @@ class ModelClient:
     def __init__(self, config: dict[str, Any]):
         self.config = config
         self.sequence = 0
+        self.episode_id = uuid.uuid4().hex
         self.last_metrics: dict[str, Any] = {}
 
     def infer(self, observations: dict[str, Any]) -> tuple[Any, float]:
         endpoint = self.config["endpoint"].rstrip("/") + self.config.get("infer_path", "/infer")
         serialization_started = time.perf_counter()
         sequence = self.sequence
+        captured_ns = time.monotonic_ns()
         body = json.dumps(
             {
                 "protocolVersion": 2,
                 "sequence": sequence,
-                "capturedMonotonicNs": time.monotonic_ns(),
+                "capturedMonotonicNs": captured_ns,
+                "context": {"episode_id": self.episode_id, "sequence": sequence,
+                            "captured_monotonic_ns": captured_ns},
                 "observations": transport_safe(observations),
             },
             separators=(",", ":"),
@@ -1150,6 +1155,7 @@ def run(config: dict[str, Any]) -> None:
                 if pending_capture_step is None:
                     raise RuntimeError("异步推理缺少观测对应的执行步")
                 done, inference = pending
+                wait_started = time.perf_counter()
                 while not done.wait(0.01):
                     if stopping["value"]:
                         break
@@ -1157,6 +1163,7 @@ def run(config: dict[str, Any]) -> None:
                     break
                 if inference.get("error") is not None:
                     raise inference["error"]
+                inference_wait_ms = (time.perf_counter() - wait_started) * 1000
                 observations = inference["observations"]
                 observation_latency_ms = float(inference["observationLatencyMs"])
                 next_actions = inference["actions"]
@@ -1191,6 +1198,7 @@ def run(config: dict[str, Any]) -> None:
                 # Synchronous inference intentionally pauses action output. Resume
                 # from a fresh clock instead of catching up with an unsafe burst.
                 next_action_at = time.monotonic()
+                inference_wait_ms = latency_ms + observation_latency_ms
                 skipped_prefix_steps = 0
 
             if inference_mode == "synchronous":
@@ -1219,6 +1227,9 @@ def run(config: dict[str, Any]) -> None:
                 next_actions = hold_action_chunk(
                     safety_config, safety_baseline
                 )
+            else:
+                safety_rejections = 0
+                last_safety_error = None
             status.remember_model_io(model_io)
             trajectory.record_inference(model_io)
             actions = next_actions
@@ -1235,6 +1246,8 @@ def run(config: dict[str, Any]) -> None:
             request_after_steps = scheduler.get("requestAfterSteps")
             runtime_timing = {
                 "targetRateHz": rate_hz,
+                "inferenceWaitMs": inference_wait_ms,
+                "actionWindowMs": action_steps * 1000.0 / rate_hz,
                 "applyMeanMs": sum(apply_latencies_ms) / len(apply_latencies_ms),
                 "applyMaxMs": max(apply_latencies_ms),
                 "scheduleLagMeanMs": sum(schedule_lags_ms) / len(schedule_lags_ms),
@@ -1325,6 +1338,8 @@ def replay_actions(config: dict[str, Any], replay: dict[str, Any]) -> dict[str, 
     stopping = {"value": False}
     signal.signal(signal.SIGTERM, lambda *_args: stopping.__setitem__("value", True))
     signal.signal(signal.SIGINT, lambda *_args: stopping.__setitem__("value", True))
+    feedback_settings = pose_feedback_settings(config, width, float(control.get("rate_hz", fps)))
+    start_verified = False
     started = time.monotonic()
     frames_applied = 0
     commands_sent = 0
@@ -1429,6 +1444,16 @@ def replay_actions(config: dict[str, Any], replay: dict[str, Any]) -> dict[str, 
 
             time.sleep(transition_remaining)
         if not stopping["value"]:
+            final_hold_s, tolerances, settle_timeout_s, sample_interval_s, stable_samples = feedback_settings
+            if final_hold_s > 0:
+                time.sleep(final_hold_s)
+            if tolerances is not None:
+                status.write("moving_to_start", mode="replay", hardwareActive=True, totalFrames=len(actions), framesApplied=0)
+                _, _, start_verified = settle_target_feedback(
+                    adapter, config, start_target, watchdog_timeout_s,
+                    tolerances, settle_timeout_s, sample_interval_s, stable_samples,
+                )
+        if not stopping["value"]:
             status.write(
                 "replaying",
                 mode="replay",
@@ -1505,6 +1530,7 @@ def replay_actions(config: dict[str, Any], replay: dict[str, Any]) -> dict[str, 
             "timingDegraded": effective_command_hz < fps * 0.98,
             "effectiveCommandHz": effective_command_hz,
             "replayDurationS": replay_elapsed_s,
+            "startPoseVerified": start_verified,
         }
         status.write(final_status, mode="replay", hardwareActive=False, **{key: value for key, value in result.items() if key != "status"})
         return result
@@ -1527,26 +1553,8 @@ def replay_actions(config: dict[str, Any], replay: dict[str, Any]) -> dict[str, 
                 pass
 
 
-def move_to_pose(config: dict[str, Any], pose: dict[str, Any]) -> dict[str, Any]:
-    """Move only the action vector controlled by the configured generic adapter."""
-    action_config = dict(config["action"])
-    width = int(action_config["width"])
-    target = pose.get("values")
-    if not isinstance(target, list) or len(target) != width or not all(_finite_number(item) for item in target):
-        raise ValueError(f"记录位姿必须包含 {width} 维有限数值")
-    duration_s = float(pose.get("duration_s", 3.0))
-    if not math.isfinite(duration_s) or duration_s <= 0 or duration_s > 60:
-        raise ValueError("位姿移动 duration_s 必须在 0 到 60 秒之间")
-
-    adapter = resolve_adapter(config["adapter"])
-    control_config = config.get("control", {})
-    control_config = control_config if isinstance(control_config, dict) else {}
-    watchdog_timeout_s = float(control_config.get("watchdog_timeout_s", 5.0))
-    pose_return = control_config.get("pose_return", {})
-    pose_return = pose_return if isinstance(pose_return, dict) else {}
-    rate_hz = float(control_config.get("rate_hz", 10))
-    if not math.isfinite(rate_hz) or rate_hz <= 0:
-        raise ValueError("control.rate_hz 必须大于 0")
+def pose_feedback_settings(config, width, rate_hz):
+    pose_return = (config.get("control") or {}).get("pose_return") or {}
     final_hold_s = float(pose_return.get("final_hold_s", max(0.1, 2.0 / rate_hz)))
     settle_timeout_s = float(pose_return.get("settle_timeout_s", 5.0))
     sample_interval_s = float(pose_return.get("sample_interval_s", max(0.05, 1.0 / rate_hz)))
@@ -1572,6 +1580,72 @@ def move_to_pose(config: dict[str, Any], pose: dict[str, Any]) -> dict[str, Any]
         raise ValueError(f"control.pose_return.tolerance 必须是正数或 {width} 维正数数组")
     if tolerances is not None and any(value <= 0 for value in tolerances):
         raise ValueError("control.pose_return.tolerance 必须逐维大于 0")
+    return final_hold_s, tolerances, settle_timeout_s, sample_interval_s, stable_samples
+
+
+def settle_target_feedback(adapter, config, normalized_target, watchdog_timeout_s,
+                           tolerances, settle_timeout_s, sample_interval_s, stable_samples):
+    """Verify measured arrival; successful command submission alone is insufficient."""
+    width = len(normalized_target)
+    baseline_key = str(config["action"]["baseline_observation"])
+    def measured_state() -> list[float]:
+        feedback = call_with_timeout(adapter.observe, watchdog_timeout_s, "observe()")
+        if not isinstance(feedback, dict):
+            raise TypeError("Robot Adapter observe() 必须返回对象")
+        feedback = mapped_observations(feedback, config.get("observation_map"))
+        values = feedback.get(baseline_key)
+        if not isinstance(values, list) or len(values) != width or not all(
+            _finite_number(item) for item in values
+        ):
+            raise ValueError("回位后的模型关节状态不是正确维度的有限数值数组")
+        return [float(item) for item in values]
+
+    observed = measured_state()
+    errors = [abs(actual - expected) for actual, expected in zip(observed, normalized_target)]
+    verified = False
+    if tolerances is not None:
+        stable = 1 if all(error <= tolerance for error, tolerance in zip(errors, tolerances)) else 0
+        settle_deadline = time.monotonic() + settle_timeout_s
+        while stable < stable_samples:
+            remaining = settle_deadline - time.monotonic()
+            if remaining <= 0:
+                worst_index = max(range(width), key=lambda i: errors[i] / tolerances[i])
+                names = ((config.get("telemetry") or {}).get("action") or {}).get("names") or []
+                label = names[worst_index] if worst_index < len(names) else f"joint_{worst_index}"
+                raise RuntimeError(
+                    f"回位未达到配置精度：{label} 误差 {errors[worst_index]:.6g}，"
+                    f"容差 {tolerances[worst_index]:.6g}"
+                )
+            time.sleep(min(sample_interval_s, remaining))
+            observed = measured_state()
+            errors = [abs(actual - expected) for actual, expected in zip(observed, normalized_target)]
+            if all(error <= tolerance for error, tolerance in zip(errors, tolerances)):
+                stable += 1
+            else:
+                stable = 0
+        verified = True
+    return observed, errors, verified
+
+
+def move_to_pose(config: dict[str, Any], pose: dict[str, Any]) -> dict[str, Any]:
+    """Move only the action vector controlled by the configured generic adapter."""
+    action_config = dict(config["action"])
+    width = int(action_config["width"])
+    target = pose.get("values")
+    if not isinstance(target, list) or len(target) != width or not all(_finite_number(item) for item in target):
+        raise ValueError(f"记录位姿必须包含 {width} 维有限数值")
+    duration_s = float(pose.get("duration_s", 3.0))
+    if not math.isfinite(duration_s) or duration_s <= 0 or duration_s > 60:
+        raise ValueError("位姿移动 duration_s 必须在 0 到 60 秒之间")
+
+    adapter = resolve_adapter(config["adapter"])
+    control_config = config.get("control", {})
+    control_config = control_config if isinstance(control_config, dict) else {}
+    watchdog_timeout_s = float(control_config.get("watchdog_timeout_s", 5.0))
+    rate_hz = float(control_config.get("rate_hz", 10))
+    if not math.isfinite(rate_hz) or rate_hz <= 0:
+        raise ValueError("control.rate_hz 必须大于 0")
+    final_hold_s, tolerances, settle_timeout_s, sample_interval_s, stable_samples = pose_feedback_settings(config, width, rate_hz)
     starter = getattr(adapter, "start", None)
     stopper = getattr(adapter, "stop", None)
     move_started = time.monotonic()
@@ -1633,42 +1707,10 @@ def move_to_pose(config: dict[str, Any], pose: dict[str, Any]) -> dict[str, Any]
         if final_hold_s > 0:
             time.sleep(final_hold_s)
 
-        def measured_state() -> list[float]:
-            feedback = call_with_timeout(adapter.observe, watchdog_timeout_s, "observe()")
-            if not isinstance(feedback, dict):
-                raise TypeError("Robot Adapter observe() 必须返回对象")
-            feedback = mapped_observations(feedback, config.get("observation_map"))
-            values = feedback.get(baseline_key)
-            if not isinstance(values, list) or len(values) != width or not all(
-                _finite_number(item) for item in values
-            ):
-                raise ValueError("回位后的模型关节状态不是正确维度的有限数值数组")
-            return [float(item) for item in values]
-
-        observed = measured_state()
-        errors = [abs(actual - expected) for actual, expected in zip(observed, normalized_target)]
-        verified = False
-        if tolerances is not None:
-            stable = 1 if all(error <= tolerance for error, tolerance in zip(errors, tolerances)) else 0
-            settle_deadline = time.monotonic() + settle_timeout_s
-            while stable < stable_samples:
-                remaining = settle_deadline - time.monotonic()
-                if remaining <= 0:
-                    worst_index = max(range(width), key=errors.__getitem__)
-                    names = ((config.get("telemetry") or {}).get("action") or {}).get("names") or []
-                    label = names[worst_index] if worst_index < len(names) else f"joint_{worst_index}"
-                    raise RuntimeError(
-                        f"回位未达到配置精度：{label} 误差 {errors[worst_index]:.6g}，"
-                        f"容差 {tolerances[worst_index]:.6g}"
-                    )
-                time.sleep(min(sample_interval_s, remaining))
-                observed = measured_state()
-                errors = [abs(actual - expected) for actual, expected in zip(observed, normalized_target)]
-                if all(error <= tolerance for error, tolerance in zip(errors, tolerances)):
-                    stable += 1
-                else:
-                    stable = 0
-            verified = True
+        observed, errors, verified = settle_target_feedback(
+            adapter, config, normalized_target, watchdog_timeout_s,
+            tolerances, settle_timeout_s, sample_interval_s, stable_samples,
+        )
         worst_index = max(range(width), key=errors.__getitem__)
         return {
             "values": normalized_target,

@@ -408,7 +408,7 @@ class TunnelSpec(StrictModel):
 
 
 class RosRuntime(StrictModel):
-    version: Literal[1, 2]
+    version: Literal[0, 1, 2]
     distro: str
     setup: list[str]
     domain_id: int | None = Field(default=None, ge=0, le=232)
@@ -554,6 +554,12 @@ class ModelEndpoint(StrictModel):
 
 
 class RobotConfig(StrictModel):
+    @model_validator(mode="before")
+    @classmethod
+    def expand_concise(cls, raw):
+        from .configuration import expand_component
+        return expand_component(raw, "robot")
+
     version: Literal[1] = 1
     kind: Literal["robot"] = "robot"
     config_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
@@ -565,6 +571,12 @@ class RobotConfig(StrictModel):
 
 
 class ModelConfig(StrictModel):
+    @model_validator(mode="before")
+    @classmethod
+    def expand_concise(cls, raw):
+        from .configuration import expand_component
+        return expand_component(raw, "model")
+
     version: Literal[1] = 1
     kind: Literal["model"] = "model"
     config_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
@@ -612,14 +624,6 @@ class DeploymentRecipe(StrictModel):
             raise ValueError("tunnel.destination_host 必须与 model.host 相同")
         if self.robot.client.host not in {None, self.robot.host}:
             raise ValueError("robot.client.host 必须为空或与 robot.host 相同")
-        if (
-            self.hosts[self.robot.host].connection == "local"
-            and self.hosts[model_host].connection == "local"
-            and self.tunnel.local_port == self.tunnel.remote_port
-        ):
-            raise ValueError(
-                "本体与模型同机时 tunnel.local_port 必须与模型 endpoint.port 不同"
-            )
         if self.robot.client.builtin == "ros2_standard" and self.robot.ros.version != 2:
             raise ValueError("内置 ros2_standard Client 只能用于 ROS2")
         return self
@@ -668,8 +672,11 @@ def compose_recipe(
         control = dict(robot_client_config.get("control") or {})
         # An action_steps value equal to the previous horizon means "use the
         # complete chunk". Keep that intent when a different model is paired.
-        if control.get("action_steps") == previous_horizon:
+        inferred_horizon = robot_client_config.pop("horizon_from_model", False)
+        if control.get("action_steps") == previous_horizon and not inferred_horizon:
             control["action_steps"] = model.model.action_horizon
+        if isinstance(control.get("action_steps"), int):
+            control["action_steps"] = min(control["action_steps"], model.model.action_horizon)
         robot_client_config["control"] = control
     if robot_client_config is not None:
         model_prompt = (model.model.load_kwargs or {}).get("default_prompt")

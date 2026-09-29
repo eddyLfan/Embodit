@@ -317,7 +317,7 @@ def test_robot_component_config_accepts_local_host() -> None:
     assert robot.host.auth is None
 
 
-def test_all_local_recipe_requires_distinct_tunnel_and_model_ports() -> None:
+def test_all_local_recipe_allows_direct_endpoint_without_second_port() -> None:
     raw = raw_recipe()
     for name in ("robot", "model"):
         raw["hosts"][name] = {
@@ -326,8 +326,7 @@ def test_all_local_recipe_requires_distinct_tunnel_and_model_ports() -> None:
             "user": "embodit",
             "service_manager": "user",
         }
-    with pytest.raises(ValueError, match="tunnel.local_port.*endpoint.port"):
-        parse_recipe(raw)
+    assert parse_recipe(raw).tunnel.local_port == raw["tunnel"]["remote_port"]
 
     raw["tunnel"]["local_port"] = raw["tunnel"]["remote_port"] + 1
     recipe = parse_recipe(raw)
@@ -1278,6 +1277,7 @@ def test_failed_live_client_switch_stops_new_client_and_restores_dry_run(
     orchestration._start_client = start_client
     orchestration._wait_client_health = wait_client_health
 
+    orchestration.dry_run_safety = {"passed": True, "rejections": 0, "error": None}
     challenge = orchestration.arm_challenge()
     with pytest.raises(RuntimeError, match="new live client unhealthy"):
         orchestration.promote_live(challenge["phrase"])
@@ -1323,6 +1323,7 @@ def test_failed_live_client_switch_faults_when_previous_client_cannot_recover(
         RuntimeError("client health failed")
     )
 
+    orchestration.dry_run_safety = {"passed": True, "rejections": 0, "error": None}
     challenge = orchestration.arm_challenge()
     with pytest.raises(RuntimeError, match="恢复原 Client 失败"):
         orchestration.promote_live(challenge["phrase"])
@@ -1362,6 +1363,7 @@ def test_live_requires_fresh_challenge_and_exact_confirmation(tmp_path: Path) ->
     orchestration._start_client = lambda: orchestration.components["client"].update(active=True)
     orchestration._wait_client_health = lambda: None
 
+    orchestration.dry_run_safety = {"passed": True, "rejections": 0, "error": None}
     challenge = orchestration.arm_challenge()
     snapshot = orchestration.promote_live(challenge["phrase"])
 
@@ -2201,6 +2203,9 @@ def test_orchestration_offline_inference_uses_resident_model_endpoint(tmp_path: 
     assert kwargs["timeout"] == 35.0
     request = json.loads(kwargs["input_data"])
     assert request["mode"] == "offline_evaluation"
+    assert request["sequence"] == 0
+    assert request["context"]["episode_id"]
+    assert request["context"]["sequence"] == 0
     assert request["observations"]["observation.state"] == [0.1, 0.2]
 
 
@@ -2525,7 +2530,7 @@ def test_web_workspace_keeps_deployment_config_read_only() -> None:
     assert "item.valid && item.source === 'project'" in javascript
     assert "/api/deploy/examples/component-configs" not in javascript
     assert "/api/deploy/orchestrations" in javascript
-    assert "renderDeploymentModelIo(snapshot.modelIo, snapshot.dryRunSafety, snapshot.trajectoryHistory, snapshot.runtimeTiming)" in javascript
+    assert "renderDeploymentModelIo(snapshot.modelIo, snapshot.dryRunSafety, snapshot.trajectoryHistory, snapshot.runtimeTiming, snapshot.clientRuntime)" in javascript
     assert 'id="deploymentInferenceMode"' in html
     assert 'id="disconnectDeploymentRobot"' in html
     assert 'id="closeDeploymentModel"' in html

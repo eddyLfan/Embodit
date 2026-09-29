@@ -3205,3 +3205,8 @@ textarea:disabled,
   button:active:not(:disabled) { transform: none; }
   .spinner { animation: none; }
 }
+
+/* Deployment diagnostics must remain readable when the sidebar narrows the panel. */
+.deployment-io-heading:has(#deploymentOutputMeta) { flex-wrap: wrap; }
+#deploymentOutputMeta { max-width: 100%; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; line-height: 1.6; }
+#deploymentOutputMeta.has-error { color: #b42318; }

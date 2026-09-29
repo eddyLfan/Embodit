@@ -1248,3 +1248,38 @@ class Adapter:
     finally:
         process.terminate()
         assert process.wait(timeout=5) == 0
+
+
+def test_async_execution_budget_is_applied_after_expired_prefix():
+    actions = [[float(i)] for i in range(25)]
+    fresh = align_async_action_chunk(actions, elapsed_steps=9, maximum_steps=10)
+    assert fresh == actions[9:19]
+    runtime = resolve_runtime_action_scheduler(
+        {"inference_mode": "asynchronous", "action_steps": 10},
+        25, available_steps=len(fresh), skipped_steps=9, inference_latency_ms=350, rate_hz=30,
+    )
+    assert runtime["actionSteps"] == 10
+    assert runtime["requestAfterSteps"] == 1
+    assert align_async_action_chunk(actions, elapsed_steps=20, maximum_steps=10) == actions[20:]
+
+
+def test_pose_feedback_reports_joint_exceeding_its_own_tolerance():
+    from deploy.assets.python_robot_client import settle_target_feedback
+    class Adapter:
+        def observe(self):
+            return {"state": [0.04, 0.0, 0.2]}
+    config = {"action": {"baseline_observation": "state"},
+              "telemetry": {"action": {"names": ["arm", "other", "gripper"]}}}
+    with pytest.raises(RuntimeError, match="arm"):
+        settle_target_feedback(Adapter(), config, [0.,0.,0.], 1., [.01,.01,1.], .001, .001, 1)
+
+
+def test_replay_refuses_to_continue_when_start_feedback_is_stuck(tmp_path):
+    path = tmp_path / "stuck_replay.py"
+    path.write_text("APPLIED=[]\nclass Adapter:\n def __init__(self,config): pass\n def start(self): pass\n def stop(self): pass\n def observe(self): return {'state':[0.,0.,0.]}\n def apply_action(self,row): APPLIED.append(row)\n")
+    config = {"adapter": {"entrypoint": "stuck_replay:Adapter", "source_path": str(tmp_path)},
+              "action": action_config(), "status_path": str(tmp_path / "status.json"),
+              "control": {"rate_hz": 100, "pose_return": {"tolerance": [.01,.01,1.], "final_hold_s": 0, "settle_timeout_s": .01, "sample_interval_s": .001}}}
+    with pytest.raises(RuntimeError, match="回位未达到"):
+        replay_actions(config, {"actions": [[.1,0.,0.],[.2,0.,0.]], "fps": 30, "move_to_start_duration_s": .01})
+    assert all(row[0] <= .1 for row in sys.modules["stuck_replay"].APPLIED)

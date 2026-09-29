@@ -1,5 +1,9 @@
 # 真机部署层使用指南
 
+> 同机模型与本体客户端现在自动直连，SDK 精简配置无需 ROS。下文 SSH 转发说明仅适用于分机部署。
+
+[工作台最小配置与测试流程 / Quick start](quickstart.zh-CN.md)
+
 [English](README.md) · **中文**
 
 本指南说明如何接入模型、本体和安全配置。Embodit 提供软件接入路径和自动回归测试，但这不代表某个本体、模型或 Checkpoint 已经完成安全验证。每种设备都必须在受控环境中重新确认 SDK/ROS 接口、单位、关节顺序、限位、生命周期操作和故障行为。
@@ -21,7 +25,7 @@ Embodit Host [Web UI / 配置 / 预检 / 编排 / 日志]
 - `ssh` 表示 Embodit 通过 SSH 管理另一台机器。
 - Robot Host 是运行 ROS/SDK 和 Robot Client 的计算节点；如果厂商控制器不能运行这些程序，应增加 Jetson/IPC 作为 Robot Host。
 - Embodit 只做控制面，不进入实时控制闭环；Robot Client 和本体独立安全链路负责动作执行与安全。
-- 当前推理链路统一由 Robot Host 主动建立到 Model Host 的 SSH 隧道。因此除了 Embodit 能管理目标主机，还必须满足 Robot Host → Model Host 的 SSH 网络可达性。
+- 分机推理由 Robot Host 主动建立到 Model Host 的 SSH 隧道，因此必须满足 Robot Host → Model Host 的 SSH 网络可达性；同机推理自动直连。
 
 配置仍然分为两份可复用组件和一份运行配置：Robot Config、Model Config，以及组合生成的 Recipe v2。
 
@@ -34,7 +38,7 @@ Embodit Host [Web UI / 配置 / 预检 / 编排 / 日志]
 | A. 本体侧 Embodit + 云模型 | Embodit 与 Robot Host 同机；模型在云 GPU | `local` | `ssh` | 本体旁有 Jetson/IPC，模型使用百度云等云开发机；推荐的云模型部署 |
 | B. 工作站本地模型 + 远端本体 | Embodit 与模型同工作站；Robot Host 是另一台机器 | `ssh` | `local` | 实验室工作站有 GPU，本体通过网线连接 |
 | C. 三端分离 | Embodit、Robot Host、Model Host 各自独立 | `ssh` | `ssh` | 模型在独立 GPU 服务器，控制面保留在操作工作站 |
-| D. 完全同机 | Embodit、Robot Host、Model Host 在同一台机器 | `local` | `local` | 本体计算机同时有足够 GPU/CPU；当前仍通过本机 SSH 隧道连接模型 |
+| D. 完全同机 | Embodit、Robot Host、Model Host 在同一台机器 | `local` | `local` | 本体计算机同时有足够 GPU/CPU；自动本地直连 |
 
 ### 2.1 模式 A：Embodit 与本体同机，模型在云端
 
@@ -135,29 +139,7 @@ export MODEL_SSH_PASSWORD='<model-password>'
 
 ### 2.4 模式 D：Embodit、本体和模型完全同机
 
-两份 Config 的 `host` 都使用 `connection: local`、`address: 127.0.0.1`、相同的本机用户，并删除 `auth`。
-
-当前版本仍用 SSH local-forward 连接 Model Runner，因此还必须：
-
-1. 在本机启用 OpenSSH server；
-2. 将 Robot Config 的 `tunnel.local_port` 与 Model Config 的 `endpoint.port` 配成不同端口，例如 `8001` 和 `8000`；
-3. 确认 GPU、ROS、Robot Client 和 Embodit 不会争抢关键资源。
-
-模式 D 示例端口：
-
-Robot Config：
-
-```json
-{"tunnel":{"local_bind":"127.0.0.1","local_port":8001}}
-```
-
-Model Config：
-
-```json
-{"endpoint":{"bind":"127.0.0.1","port":8000}}
-```
-
-如果设备资源紧张，优先使用模式 A，将模型移到独立 GPU 主机。
+模型与本体客户端通过本地 HTTP 直连，不创建 SSH 隧道，也不要求本机 SSH server。两份精简配置都可以省略 `host`；完整配置可显式使用 `connection: local`。`tunnel.local_port` 不参与直连，允许与模型端口相同。SDK 本体无需 ROS，参见最小配置指南。
 
 ### 2.5 所有模式共同的设备要求
 
