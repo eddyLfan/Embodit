@@ -9,3 +9,7 @@ Pairing binds the model horizon and task prompt. Dry Run validates current outpu
 Stateful models may implement `set_inference_context` using episode ID, sequence and monotonic capture time. Independent offline evaluations use isolated contexts. Replay and pose return share measured-arrival checks when per-joint feedback tolerances are configured. Submitted commands are not proof of physical arrival.
 
 See [the detailed guide](quickstart.zh-CN.md) for configuration, timing and lifecycle contracts. No model weights, credentials or private model implementations are included.
+
+## Reusable configuration assets / 可复用配置资产
+
+[Astribot S1 and model profiles / S1 本体与模型配置](../../config/deployment/assets/README.md) include the SDK adapter, observation/action mapping, and model-specific inference settings. Copy selected profiles to `config/local/` and replace the documented placeholders.

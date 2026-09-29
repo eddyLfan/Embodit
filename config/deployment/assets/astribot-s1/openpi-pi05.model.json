@@ -1,0 +1,28 @@
+{
+  "config_id": "openpi-pi05-astribot-example",
+  "name": "openpi-pi05 / Astribot S1",
+  "model": {
+    "workdir": "/path/to/Embodit/third_party/models/openpi",
+    "environment": {
+      "CUDA_VISIBLE_DEVICES": "0",
+      "XLA_PYTHON_CLIENT_MEM_FRACTION": "0.85"
+    },
+    "startup_timeout_s": 1200.0,
+    "provider": "openpi",
+    "checkpoint": "/path/to/checkpoint",
+    "python_executable": "/path/to/openpi-pi05-env/bin/python",
+    "load_kwargs": {
+      "default_prompt": "separate the stacked blue, yellow, and green pouches so they lie side by side",
+      "config_name": "pi05_astribot_retrain_v1",
+      "norm_stats_asset_id": "astribot_retrain_v1/separate_pockets2",
+      "image_preprocessing": {
+        "mode": "policy"
+      },
+      "clamp_astribot_gripper_min_to_zero": true,
+      "astribot_gripper_zero_tolerance": 1.0
+    },
+    "action_horizon": 50,
+    "source_path": "/path/to/Embodit/third_party/models/openpi/src"
+  },
+  "kind": "model"
+}

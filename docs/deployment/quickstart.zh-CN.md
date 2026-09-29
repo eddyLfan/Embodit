@@ -50,3 +50,7 @@ PYTHONPATH=backend .venv/bin/python -m deploy.cli compose config/local/robot.jso
 回放执行数据中的动作，与模型推理无关。`framesApplied` 表示指令已提交，不表示实测跟踪到位。若配置 `control.pose_return.tolerance`，回放和回位共用实测反馈到位校验；回放起点不满足容差时不继续轨迹。不同关节单位不同，失败提示按误差/容差比例选择实际越界维度。
 
 机器人反馈延迟、控制器滤波和场景初始姿态仍需现场验证。工作台不会擅自切换厂商滤波模式或修改关节阈值。
+
+## 可复用配置资产
+
+[配置资产目录](../../config/deployment/assets/README.md) 提供 Astribot S1 薄适配器、观测与动作映射，以及三套模型推理配置。复制需要的配置到 `config/local/`，按说明替换主机和路径即可复用。

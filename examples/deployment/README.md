@@ -9,3 +9,5 @@ host, path, mapping, unit, and physical limit, then complete preflight and Dry
 Run before Live. 示例仅供复制修改，不能原样用于真机；进入 Live 前必须替换全部占位内容并完成预检与 Dry Run。
 
 Full guide / 完整指南: [English](../../docs/deployment/README.md) · [中文](../../docs/deployment/README.zh-CN.md) · [Third-party notices](../../third_party/README.md)
+
+Reusable device/model profiles / 可复用本体与模型配置：[Configuration assets](../../config/deployment/assets/README.md).

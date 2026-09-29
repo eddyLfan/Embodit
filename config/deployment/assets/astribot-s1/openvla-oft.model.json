@@ -1,0 +1,27 @@
+{
+  "config_id": "openvla-oft-astribot-example",
+  "name": "openvla-oft / Astribot S1",
+  "kind": "model",
+  "workdir": "/path/to/Embodit/third_party/models/openvla-oft",
+  "environment": {
+    "CUDA_VISIBLE_DEVICES": "0",
+    "HF_HUB_OFFLINE": "1",
+    "TOKENIZERS_PARALLELISM": "false",
+    "ASTRIBOT_NUM_ACTIONS_CHUNK": "25"
+  },
+  "startup_timeout_s": 1200.0,
+  "entrypoint": "openvla_oft_embodit:OpenVLAOFTAdapter",
+  "checkpoint": "/path/to/checkpoint",
+  "python_executable": "/path/to/openvla-oft-env/bin/python",
+  "load_kwargs": {
+    "default_prompt": "separate the stacked blue, yellow, and green pouches so they lie side by side",
+    "unnorm_key": "separate_pockets2",
+    "center_crop": false,
+    "image_resize_mode": "astribot_retrain_v1",
+    "seed": 42,
+    "action_horizon": 25,
+    "clip_astribot_grippers": true
+  },
+  "action_horizon": 25,
+  "source_path": "/path/to/Embodit/third_party/models/openvla-oft"
+}

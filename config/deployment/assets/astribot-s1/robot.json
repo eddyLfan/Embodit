@@ -1,0 +1,185 @@
+{
+  "config_id": "astribot-s1-example",
+  "name": "Astribot S1 / 16D arms and grippers",
+  "robot": {
+    "ros": {
+      "version": 1,
+      "distro": "noetic",
+      "setup": ["/opt/ros/noetic/setup.bash", "/path/to/astribot_workspace/astribot_common/env.sh", "/path/to/astribot_workspace/astribot_deployment/env.sh"],
+      "master_uri": "http://127.0.0.1:11311"
+    },
+    "bringup": {
+      "command": ["/usr/bin/bash", "-lc", "/usr/bin/systemctl is-active --quiet robot_start.service || exit 1; while /usr/bin/systemctl is-active --quiet robot_start.service; do /usr/bin/sleep 2; done; exit 1"],
+      "workdir": "/path/to/astribot_workspace",
+      "startup_timeout_s": 15.0
+    },
+    "readiness": {
+      "timeout_s": 30.0,
+      "nodes": ["/astribot_hardware_node", "/astribot_chassis_astribot_head_astribot_torso_astribot_arm_left_astribot_arm_right_astribot_gripper_left_astribot_gripper_right", "/init_driver_service", "/joint_block_service"],
+      "topics": [
+        {
+          "name": "/astribot_whole_body/joint_states",
+          "type": "astribot_msgs/RobotJointState",
+          "minimum_rate_hz": 100.0,
+          "sample_seconds": 1.5,
+          "maximum_age_ms": 500.0
+        },
+        {
+          "name": "/astribot_arm_left/joint_space_states",
+          "type": "astribot_msgs/RobotJointState",
+          "minimum_rate_hz": 100.0,
+          "sample_seconds": 1.5,
+          "maximum_age_ms": 500.0
+        },
+        {
+          "name": "/astribot_arm_right/joint_space_states",
+          "type": "astribot_msgs/RobotJointState",
+          "minimum_rate_hz": 100.0,
+          "sample_seconds": 1.5,
+          "maximum_age_ms": 500.0
+        },
+        {
+          "name": "/astribot_mode",
+          "type": "std_msgs/Int32",
+          "minimum_rate_hz": 10.0,
+          "sample_seconds": 1.5,
+          "maximum_age_ms": 500.0
+        },
+        {
+          "name": "/astribot_error_code/multi_error_code",
+          "type": "std_msgs/String",
+          "minimum_rate_hz": 10.0,
+          "sample_seconds": 1.5,
+          "maximum_age_ms": 500.0
+        }
+      ],
+      "services": [
+        {
+          "name": "/astribot/get_robot_type",
+          "type": "std_srvs/Trigger"
+        },
+        {
+          "name": "/astribot/device_activate_service",
+          "type": "astribot_msgs/RawRequest"
+        },
+        {
+          "name": "/astribot/joint_block_service",
+          "type": "astribot_msgs/RawRequest"
+        }
+      ]
+    },
+    "client": {
+      "setup": ["/path/to/astribot_workspace/astribot_sdk/env.sh"],
+      "environment": {
+        "PYTHONPATH": "/path/to/astribot_workspace/astribot_sdk/astribot_msgs/build/devel/lib/python3/dist-packages:/path/to/astribot_workspace/astribot_common/astribot_base_install/astribot_msgs/lib/python3/dist-packages:/path/to/astribot_workspace/astribot_common/astribot_robotics_install/astribot_msgs/lib/python3/dist-packages:/opt/ros/noetic/lib/python3/dist-packages:/path/to/astribot_workspace/astribot_sdk"
+      },
+      "startup_timeout_s": 180.0,
+      "restart": "no",
+      "builtin": "python_adapter",
+      "config": {
+        "adapter": {
+          "entrypoint": "astribot_s1:RobotAdapter",
+          "source_file": "/path/to/Embodit/config/deployment/assets/astribot-s1/astribot_s1.py",
+          "python_executable": "python3",
+          "config": {
+            "rate_hz": 30,
+            "high_control_rights": false,
+            "control_way": "filter",
+            "part_attributes": ["arm_left_name", "effector_left_name", "arm_right_name", "effector_right_name"],
+            "part_sizes": [7, 1, 7, 1],
+            "cameras": [
+              {
+                "name": "head_rgbd",
+                "observation_key": "observation/image",
+                "image_type": "color"
+              },
+              {
+                "name": "left_wrist_rgbd",
+                "observation_key": "observation/wrist_image",
+                "image_type": "color"
+              },
+              {
+                "name": "right_wrist_rgbd",
+                "observation_key": "observation/right_wrist_image",
+                "image_type": "color"
+              }
+            ],
+            "camera_startup_timeout_s": 20,
+            "observation_timeout_s": 3,
+            "preserve_compressed": true,
+            "jpeg_quality": 85,
+            "command_ack_timeout_s": 0.5
+          },
+          "module_search_paths": ["/path/to/astribot_workspace/astribot_sdk"]
+        },
+        "telemetry": {
+          "max_image_bytes": 750000,
+          "preview_rate_hz": 8,
+          "cameras": [
+            {
+              "key": "observation/image",
+              "label": "头部相机"
+            },
+            {
+              "key": "observation/wrist_image",
+              "label": "左腕相机"
+            },
+            {
+              "key": "observation/right_wrist_image",
+              "label": "右腕相机"
+            }
+          ],
+          "state": {
+            "key": "observation/state",
+            "label": "关节状态",
+            "names": ["left_arm_1", "left_arm_2", "left_arm_3", "left_arm_4", "left_arm_5", "left_arm_6", "left_arm_7", "left_gripper", "right_arm_1", "right_arm_2", "right_arm_3", "right_arm_4", "right_arm_5", "right_arm_6", "right_arm_7", "right_gripper"],
+            "units": ["rad", "rad", "rad", "rad", "rad", "rad", "rad", "%", "rad", "rad", "rad", "rad", "rad", "rad", "rad", "%"]
+          },
+          "action": {
+            "names": ["left_arm_1", "left_arm_2", "left_arm_3", "left_arm_4", "left_arm_5", "left_arm_6", "left_arm_7", "left_gripper", "right_arm_1", "right_arm_2", "right_arm_3", "right_arm_4", "right_arm_5", "right_arm_6", "right_arm_7", "right_gripper"],
+            "units": ["rad", "rad", "rad", "rad", "rad", "rad", "rad", "%", "rad", "rad", "rad", "rad", "rad", "rad", "rad", "%"]
+          }
+        },
+        "action": {
+          "width": 16,
+          "horizon": 50,
+          "baseline_observation": "observation/state",
+          "minimum": [-3.0, -1.4, -3.0, 0.0, -2.0, -0.6, -1.4, 0.0, -3.0, -1.4, -1.4, 0.0, -2.0, -0.6, -1.4, 0.0],
+          "maximum": [3.0, 0.4, 1.4, 2.4, 2.0, 0.6, 1.4, 100.0, 3.0, 0.4, 3.0, 2.4, 2.0, 0.6, 1.4, 100.0],
+          "max_step": [0.28, 0.28, 0.28, 0.5, 0.5, 0.56, 0.56, 100.0, 0.28, 0.28, 0.28, 0.5, 0.5, 0.56, 0.56, 100.0]
+        },
+        "control": {
+          "rate_hz": 30,
+          "watchdog_timeout_s": 1.0,
+          "dry_run_rate_hz": 5,
+          "pose_return": {
+            "tolerance": [0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 1.0, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 1.0],
+            "final_hold_s": 0.3,
+            "settle_timeout_s": 8.0,
+            "sample_interval_s": 0.1,
+            "stable_samples": 3
+          },
+          "inference_mode": "asynchronous",
+          "action_steps": 10,
+          "asynchronous": {
+            "request_after_steps": "auto"
+          }
+        },
+        "dry_run_observation_source": "adapter"
+      }
+    }
+  },
+  "tunnel": {
+    "local_port": 8001
+  },
+  "kind": "robot",
+  "host": {
+    "address": "robot.example",
+    "user": "robot",
+    "auth": {
+      "type": "key",
+      "identity_file": "/path/to/robot-ssh-key"
+    },
+    "service_manager": "user"
+  }
+}
