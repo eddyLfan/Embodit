@@ -14,8 +14,8 @@
   "checkpoint": "/path/to/checkpoint",
   "python_executable": "/path/to/openvla-oft-env/bin/python",
   "load_kwargs": {
-    "default_prompt": "separate the stacked blue, yellow, and green pouches so they lie side by side",
-    "unnorm_key": "separate_pockets2",
+    "default_prompt": "YOUR_TASK_PROMPT",
+    "unnorm_key": "YOUR_DATASET_STATS_KEY",
     "center_crop": false,
     "image_resize_mode": "astribot_retrain_v1",
     "seed": 42,

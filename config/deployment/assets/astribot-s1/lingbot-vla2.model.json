@@ -13,10 +13,12 @@
   "checkpoint": "/path/to/checkpoint",
   "python_executable": "/path/to/lingbot-vla2-env/bin/python",
   "load_kwargs": {
-    "default_prompt": "separate the stacked blue, yellow, and green pouches so they lie side by side",
-    "task": "separate_pockets2",
+    "default_prompt": "YOUR_TASK_PROMPT",
+    "task": "YOUR_TASK_ID",
     "use_compile": false,
-    "tokenizer_path": "/path/to/Qwen3-VL-4B-Instruct"
+    "tokenizer_path": "/path/to/Qwen3-VL-4B-Instruct",
+    "training_config_path": "/path/to/training-config.yaml",
+    "norm_stats_path": "/path/to/norm-stats.json"
   },
   "action_horizon": 50,
   "source_path": "/path/to/Embodit/third_party/models/lingbot-vla-v2"
