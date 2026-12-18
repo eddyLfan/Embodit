@@ -1,35 +1,44 @@
-# Deployment workbench
+# Linux server, Windows forwarding and robot
 
-## Windows workbench with separate Linux robot and inference hosts
+**English** · [中文](quickstart.zh-CN.md) · [Configuration reference](README.md)
 
-1. Copy [robot.json](../../config/deployment/ssh/robot.json) and [model.json](../../config/deployment/ssh/model.json) into `config/local/`. Keep each `config_id` unique and preserve existing files.
-2. Both hosts use `connection=ssh` and `auth.type=key`. Set each `host.address`, `port` and `user` to a login reachable directly from Windows. Use a DNS name or IP. SSH aliases are unsupported. Set `auth.identity_file` and any `adapter.source_file` to absolute Windows paths. Use Linux paths for the remote SDK, model code, interpreter and weights.
-3. The robot needs systemd. Configure its adapter, observation mapping, action dimensions, order, limits and step sizes. **Replace the example limits before use.**
-4. The model template uses `host.service_manager=ssh`. Its Linux host needs Bash, `python3` and the model environment. It can run without systemd. Exiting the workbench service closes the foreground SSH session and stops the model. Cleanup may be delayed after a network failure.
-
-### Choose the inference route in the model config
-
-| Model `host.tunnel_via` | When to use it | What happens |
+| Location | Role | Default loopback ports |
 |---|---|---|
-| `robot` (default) | The robot can reach the model host over SSH. If the robot uses another address or port for the same host, set `host.tunnel_address` or `host.tunnel_port`. | At startup the robot creates a tunnel key. Embodit installs its restricted public key in the model account's `authorized_keys`. |
-| `workbench` | Only Windows can reach both hosts. Use two distinct SSH endpoints with key authentication. Omit `tunnel_address` and `tunnel_port`. | Inference passes through Windows. Keep the workbench online. No robot tunnel key is installed on the model host. |
+| Linux server | Embodit, data, model environment and checkpoints | Web `8765`, model `8000`, forwarded robot SSH `2222` |
+| Windows | Browser and OpenSSH client with access to both server and robot SSH | Browser `8765` |
+| Linux robot | SSH server, Python 3, systemd, ROS and SDK | Inference `8001` |
 
-For the relay, add `"tunnel_via": "workbench"` inside `host` in **model.json**. Keep the robot's `tunnel.local_bind` and the model's `endpoint.bind` at their default `127.0.0.1`.
+## 1. Prepare files on Linux
 
-Open **Robot deployment → Setup**, select both configs and run **Preflight**. It checks SSH logins, the selected service managers, model paths and, for the default route, TCP reachability from the robot. It does not start services, install tunnel keys or verify SSH forwarding permissions. Connecting the robot can power it on or move it to its initial pose.
+Windows signs in to the server with `ssh workspace`. The server authenticates to the robot through the forwarded TCP connection. Keep the Windows private key on Windows. Authorize a separate Linux public key on the robot account or use an environment variable as described below. The server needs no systemd and the robot needs no login to the server.
 
-## Local Linux setup
+```bash
+mkdir -p -m 700 config/local
+cp -n config/deployment/{robot.minimal,model.minimal,probe.model}.json config/local/
+```
 
-Start with `config/deployment/model.minimal.json` and `robot.minimal.json`. Copy them to `config/local/`, set real paths and robot action limits. Models implement `load`/`predict`; robot adapters implement observation and action submission. No vendor or model-specific assumptions are required by the scheduler.
+- Set `host.user` in the robot profile. The default private key is `~/.ssh/embodit_robot` on Linux with mode `600`. For password authentication set `host.auth` to `{"type":"password_env","environment_variable":"ROBOT_PASSWORD"}` and supply the variable to the server before startup.
+- `host.address` is always `127.0.0.1`. `host.port` defaults to `2222`. Supply the real IP only in the forwarding command. Select the robot's systemd manager with `host.service_manager`, either `user` (default) or `system`.
+- Omit the model `host`. Model interpreter, source and checkpoint paths are on Linux. Adapter `source_path` refers to the robot, while `source_file` is uploaded from Linux. See the [Astribot profiles](../../config/deployment/assets/astribot-s1/README.md).
+- For migration remove model SSH settings, `tunnel_via` and model and tunnel `restart`. Preserve mappings, training and action settings, give each file a unique `config_id` and recompose old Recipes.
 
-Omit `host` to run on the Embodit machine as its current user. For SSH hosts supply address, user and key/password-environment authentication. Same-host model/robot processes use direct HTTP; separate hosts use a managed SSH tunnel. SDK-only concise robot configs do not require ROS. Existing full configs remain supported.
+## 2. Start on Linux and generate the command
 
-Pairing binds the model horizon and task prompt. Dry Run validates current output before Live; stopping execution can retain the loaded model. Asynchronous scheduling discards the elapsed prefix from the complete prediction before taking the execution budget. The UI separates compute, transport and action waiting, and shows current rejection reasons. Preview transfer cannot block component health supervision.
+```bash
+bash embodit.sh start /path/to/datasets
+bash embodit.sh forward-command workspace --robot 192.0.2.20
+```
 
-Stateful models may implement `set_inference_context` using episode ID, sequence and monotonic capture time. Independent offline evaluations use isolated contexts. Replay and pose return share measured-arrival checks when per-joint feedback tolerances are configured. Submitted commands are not proof of physical arrival.
+Replace the data directory, Windows SSH alias and robot IP. Paste the entire printed `ssh` line into Windows PowerShell and keep it running. After `EMBODIT_RELAY_READY` appears, open the private URL printed separately. Keep the URL secret as it grants deployment access.
 
-See [the detailed guide](README.md) for configuration, timing and lifecycle contracts. No model weights, credentials or private model implementations are included.
+- `-L` forwards the browser to the Linux web service. Omit `--robot IP` for data alone.
+- `-R` forwards Linux `127.0.0.1:2222` through Windows to robot SSH. During inference Embodit uses that connection to forward robot `127.0.0.1:8001` back to Linux `127.0.0.1:8000`.
+- Use `forward-command workspace 9876 --robot 192.0.2.20` to change the Windows port. `--robot-port` selects the actual robot SSH port. `--bridge-port` must match the profile's `host.port` on Linux. Set `EMBODY_PORT` before startup to change the server web port.
+- Both sshd instances must permit the relevant TCP forwards and keep `GatewayPorts no`. Verify robot identity on any host key change. Use distinct bridge ports for different robots.
 
-## Reusable configuration assets / 可复用配置资产
+## 3. Verify before hardware use
 
-[Astribot S1 and model profiles / S1 本体与模型配置](../../config/deployment/assets/README.md) include the SDK adapter, observation/action mapping, and model-specific inference settings. Copy selected profiles to `config/local/` and replace the documented placeholders.
+1. In Setup select the robot and `workspace-probe`. Run Preflight, then Test inference link. Preflight checks prerequisites. The link test starts a temporary CPU service and sends ten synthetic requests from the robot to verify responses and round-trip times. It returns empty actions and starts neither ROS nor the control client.
+2. Switch to a real model. Check SDK paths, observations, action order, units, rates and limits. Load the model alone for offline evaluation on recorded frames.
+3. **Have an operator and physical emergency stop ready before connecting hardware.** Configured power-on and pose initialization can happen before Dry Run. Only consider Live after a successful Dry Run.
+4. Stop the deployment and verify the robot state before pressing Ctrl+C in PowerShell. Closing a browser leaves services running. A network failure can interrupt remote cleanup, so verify the robot processes on site. Finally run `bash embodit.sh stop` on Linux.

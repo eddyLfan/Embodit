@@ -17,12 +17,12 @@
 ## 最少需要修改的内容
 
 1. 将 `robot.json` 和需要的 `*.model.json` 复制到 `config/local/`。若保留多套任务配置，给每份设置不同的 `config_id` 和易读 `name`。
-2. 本体：填写 `host` 的地址、用户和密钥文件路径；将 `/path/to/astribot_workspace` 替换为本体机 SDK 工作区。校对 ROS setup、PYTHONPATH、`robot_start.service`、节点和话题是否符合该台机器的 SDK。SDK 依赖 ROS1 Noetic、NumPy、OpenCV，机器人基础服务需已启动。
+2. 本体：填写 `host.user` 和 Linux 上的密钥路径。本体 IP 用于[Windows 转发](../../../../docs/deployment/quickstart.zh-CN.md)。将 `/path/to/astribot_workspace` 替换为本体机 SDK 工作区。校对 ROS setup、PYTHONPATH、`robot_start.service`、节点和话题是否符合该台机器的 SDK。SDK 依赖 ROS1 Noetic、NumPy、OpenCV，机器人基础服务需已启动。
 3. `adapter.source_file` 是 **Embodit 管理机**上的本文件夹 `astribot_s1.py` 的绝对路径，工作台会上传这个单文件；`module_search_paths`、ROS setup 和 SDK 路径属于 **本体机**。无需在本体安装完整 Embodit 仓库。
-4. 模型：将 `/path/to/Embodit` 替换为 **模型机**的仓库路径，填写 `python_executable` 和 `checkpoint`。依赖使用该模型仓库的环境，不使用管理端 Python。模型省略 `host` 表示在管理机执行；远程模型添加 [快速指南中的 host 配置](../../../../docs/deployment/quickstart.zh-CN.md)。
+4. 模型：将 `/path/to/Embodit` 替换为 **Linux 服务器**的仓库路径，填写 `python_executable` 和 `checkpoint`。依赖使用该模型仓库的环境，不使用管理端 Python。模型省略 `host`，由管理端直接托管。
 5. 根据自己的训练产物填写 `load_kwargs` 中的 `YOUR_*` 占位项：`default_prompt` 是实际任务指令；PI 的 `config_name` 和 `norm_stats_asset_id` 分别为已注册训练配置名和 checkpoint 内的统计资产键；LingBot 的 `task` 是包装器支持的任务标识，另填写训练 YAML 和统计文件路径；OFT 的 `unnorm_key` 是 checkpoint 的 `dataset_statistics.json` 中对应的键。这些值与所选 checkpoint 配套，留在本地配置中维护。
 
-`YOUR_*`、`/path/to/...` 和 `robot.example` 都是字面占位值，工作台不会自动进行变量替换。模型内部使用的相对资产路径按该模型包装器规则解析。
+`YOUR_*`、`/path/to/...` 都是字面占位值，工作台不会自动进行变量替换。模型内部使用的相对资产路径按该模型包装器规则解析。
 
 ## 权重与辅助资产
 

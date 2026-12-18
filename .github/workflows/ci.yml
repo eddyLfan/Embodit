@@ -14,20 +14,15 @@ concurrency:
 
 jobs:
   python:
-    name: Python ${{ matrix.python-version }} · ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Python ${{ matrix.python-version }} · Linux
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
         python-version: ["3.10", "3.12"]
-        include:
-          - os: windows-latest
-            python-version: "3.12"
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUTF8: "1"
-      UV_PROJECT_ENVIRONMENT: ${{ matrix.os == 'windows-latest' && '.venv-windows' || '.venv' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -42,12 +37,7 @@ jobs:
       - name: Compile backend
         run: uv run --no-sync python -m compileall -q backend
       - name: Check launcher syntax
-        if: runner.os == 'Linux'
         run: bash -n embodit.sh
-      - name: Check Windows launcher
-        if: runner.os == 'Windows'
-        run: .\embodit.cmd --check
-
   frontend:
     name: Frontend
     runs-on: ubuntu-latest

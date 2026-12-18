@@ -3,15 +3,13 @@
 
 from __future__ import annotations
 
-import _thread
 import argparse
 import os
 import signal
 import sys
 import traceback
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from pathlib import Path
-from threading import Event, Thread
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -26,32 +24,6 @@ class ConversionCancelled(BaseException):
     """Asynchronous worker cancellation that normal data fallbacks cannot swallow."""
 
     pass
-
-
-@contextmanager
-def _interrupt_on_cancel(control: JobControl):
-    """Interrupt long exports between progress callbacks without killing by PID."""
-    if os.name != "nt":
-        yield
-        return
-    stopped = Event()
-
-    def watch():
-        while not stopped.wait(0.1):
-            if control.status() in {None, "cancelled"}:
-                if not stopped.is_set():
-                    # Deliver to this worker's main thread only. The same
-                    # exception as on POSIX unwinds staging and encoder cleanup.
-                    _thread.interrupt_main(signal.SIGTERM)
-                return
-
-    thread = Thread(target=watch, daemon=True, name="convert-cancel")
-    thread.start()
-    try:
-        yield
-    finally:
-        stopped.set()
-        thread.join()
 
 
 def _run_job(job: dict, job_kind: str, on_progress) -> dict:
@@ -142,8 +114,7 @@ def main() -> int:
             raise ConversionCancelled("任务已取消")
 
     try:
-        with _interrupt_on_cancel(control):
-            result = _run_job(job, job_kind, on_progress)
+        result = _run_job(job, job_kind, on_progress)
         finished_count = int(
             result.get("episodes") or result.get("totalEpisodes") or job.get("total") or 0
         )

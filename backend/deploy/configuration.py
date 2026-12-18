@@ -1,6 +1,5 @@
 """Expand concise component configs; runtime recipes remain one canonical schema."""
 from copy import deepcopy
-import getpass
 
 
 def expand_component(raw, kind):
@@ -8,8 +7,8 @@ def expand_component(raw, kind):
         return raw
     value = deepcopy(raw)
     value.setdefault("name", value.get("config_id", ""))
-    value.setdefault("host", {"connection": "local", "address": "127.0.0.1", "user": getpass.getuser(), "service_manager": "user"})
     if kind == "model":
+        value.setdefault("host", {"connection": "local"})
         if "model" not in value and "entrypoint" in value:
             keys = ("entrypoint", "checkpoint", "python_executable", "source_path", "workdir", "environment", "setup", "load_kwargs", "predict_kwargs", "action_horizon", "startup_timeout_s")
             model = {k: value.pop(k) for k in keys if k in value}

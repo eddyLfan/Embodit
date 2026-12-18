@@ -70,5 +70,5 @@ def test_public_assets_do_not_include_local_machine_settings():
         for private in ("/home/acting/", "/home/astribot/", "/media/vlm/", "geomem", "password"):
             assert private not in text.lower()
     robot = json.loads((ASSET / "robot.json").read_text())
-    assert robot["host"]["address"] == "robot.example"
-    assert robot["host"]["auth"]["identity_file"].startswith("/path/to/")
+    assert "address" not in robot["host"]
+    assert robot["host"]["auth"]["identity_file"].startswith("~/.ssh/")

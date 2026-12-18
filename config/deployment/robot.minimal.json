@@ -1,6 +1,13 @@
 {
   "kind": "robot",
   "config_id": "my-robot",
+  "host": {
+    "user": "robot",
+    "auth": {
+      "type": "key",
+      "identity_file": "~/.ssh/embodit_robot"
+    }
+  },
   "adapter": {
     "entrypoint": "my_robot:Adapter",
     "source_path": "/path/to/robot/project"

@@ -12,7 +12,6 @@
     const search = $('#folderSearch');
     const type = $('#folderType');
     const input = $('#pathInput');
-    const drive = $('#driveSelect');
     const list = $('#folderList');
     const pending = latestRequest();
     let directory;
@@ -80,17 +79,6 @@
       render();
     }
 
-    function setDrives(drives) {
-      drive.replaceChildren(...drives.map(path => new Option(path.slice(0, 2), path)));
-      drive.hidden = !drives.length;
-      drive.parentElement.classList.toggle('with-drives', drives.length > 0);
-      if (drives.length) input.placeholder = drives[0] + 'datasets';
-    }
-
-    function syncDrive() {
-      if (!drive.hidden) drive.value = directory?.path.slice(0, 3).toUpperCase() || '';
-    }
-
     async function browse(path) {
       const request = pending.start();
       list.setAttribute('aria-busy', 'true');
@@ -121,7 +109,6 @@
         }
       } finally {
         if (request.current()) {
-          syncDrive();
           list.removeAttribute('aria-busy');
           list.inert = false;
         }
@@ -130,7 +117,6 @@
 
     function bind() {
       localize();
-      drive.addEventListener('change', () => browse(drive.value));
       $('#browsePath').addEventListener('click', () => browse(input.value.trim()));
       $('#openPath').addEventListener('click', () => openDataset(input.value.trim()));
       $('#goParent').addEventListener('click', () => directory?.parent && browse(directory.parent));
@@ -153,7 +139,7 @@
         else if (data.convert) convert(data.convert, data.format || null);
       });
     }
-    return { bind, browse, localize, setDrives };
+    return { bind, browse, localize };
   }
 
   window.EmbodyBrowser = { createBrowser };

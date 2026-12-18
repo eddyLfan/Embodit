@@ -117,24 +117,8 @@ test('reopening even the same QC scan rejects stale detail and overview response
   assert.equal(state.qcDetailByEpisode.size, 0);
 });
 
-test('server-side paths support Windows drive letters, slash input, Unicode and UNC shares', () => {
-  const paths = window.EmbodyUtils.serverPaths('windows');
-  assert.ok(paths.absolute('D:/Robot data'));
-  assert.ok(paths.absolute('D:\\机器人数据'));
-  assert.ok(paths.absolute('\\\\server\\share\\dataset'));
-  for (const path of ['D:relative', '/data', '\\folder', 'relative', '\\\\server']) {
-    assert.equal(paths.absolute(path), false);
-  }
-  assert.equal(paths.dirname('D:\\demo'), 'D:\\');
-  assert.equal(paths.dirname('D:\\'), 'D:\\');
-  assert.equal(paths.basename('D:/robot/demo.mcap'), 'demo.mcap');
-  assert.equal(paths.join('D:\\', 'demo'), 'D:\\demo');
-  assert.equal(paths.join(paths.dirname('\\\\server\\share\\demo'), 'out'), '\\\\server\\share\\out');
-  assert.equal(paths.key('D:/Robot/Data/'), paths.key('d:\\robot\\data'));
-});
-
 test('POSIX server paths keep case and literal backslashes', () => {
-  const paths = window.EmbodyUtils.serverPaths('posix');
+  const paths = window.EmbodyUtils.serverPaths();
   assert.ok(paths.absolute('/data/robot'));
   assert.equal(paths.absolute('D:\\robot'), false);
   assert.equal(paths.dirname('/demo'), '/');

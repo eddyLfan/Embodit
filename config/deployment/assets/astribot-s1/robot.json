@@ -174,12 +174,10 @@
   },
   "kind": "robot",
   "host": {
-    "address": "robot.example",
     "user": "robot",
     "auth": {
       "type": "key",
-      "identity_file": "/path/to/robot-ssh-key"
-    },
-    "service_manager": "user"
+      "identity_file": "~/.ssh/embodit_robot"
+    }
   }
 }

@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux remote process guard")
-GUARD = Path(__file__).resolve().parents[1] / "backend/deploy/assets/ssh_model_guard.py"
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process guard")
+GUARD = Path(__file__).resolve().parents[1] / "backend/deploy/model_guard.py"
 
 
 @pytest.mark.parametrize("end", ["eof", "hup", "term", "wrapper"])

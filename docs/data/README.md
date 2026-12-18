@@ -8,17 +8,14 @@ datasets are treated as read-only; derived datasets are written to a new path.
 
 ## 1. Start and path scope
 
-On Windows, double-click [embodit.cmd](../../embodit.cmd) or run `.\embodit.cmd "D:\Robot data"` in PowerShell. Use the drive selector and enter absolute paths on the host for exports and merges. On Linux or WSL, run the following command.
+Run these commands on Linux. Paste the generated SSH line into Windows PowerShell, keep it open and open the private URL. Use Linux paths for datasets, exports and merges.
 
 ```bash
 bash embodit.sh start /path/to/datasets
+bash embodit.sh forward-command workspace
 ```
 
-The path is the workspace's initial directory. On localhost it is not a
-security boundary: an authenticated client may request other absolute paths
-available to the service account. A non-loopback listener automatically enables
-`EMBODIT_SANDBOX=1`, which confines client-supplied data paths to this root.
-Internal state and cache directories remain separate.
+The initial directory does not restrict access to other files available to the Linux account. Set `EMBODIT_SANDBOX=1` before launch to confine data paths to the selected root.
 
 The first start synchronizes the locked **core** environment. CUDA,
 provider-specific environments, checkpoints, and system tools are not installed
@@ -26,8 +23,7 @@ by this step.
 
 | Variable | Purpose |
 |---|---|
-| `EMBODY_HOST` / `EMBODY_PORT` | Bind address and port; defaults `127.0.0.1:8765` |
-| `EMBODY_PUBLIC_HOST` | Host printed in the browser URL; does not configure networking |
+| `EMBODY_PORT` | Bind address and port; defaults `127.0.0.1:8765` |
 | `EMBODIT_SANDBOX=1` | Confine client-supplied paths to the data root |
 | `EMBODIT_PYPI_MIRROR` | `tsinghua`, `official`, or a trusted Simple Index URL |
 | `EMBODIT_CACHE_DIR` | Cache, reports, and detached-job state |
@@ -35,9 +31,7 @@ by this step.
 | `EMBODIT_HDF5_FPS` | Fallback when recognized HDF5 data has no FPS |
 | `EMBODIT_MCAP_GAP_S` | Episode split gap for a single MCAP file |
 
-The built-in service uses bearer-token authentication over plain HTTP. Keep it
-on localhost or a trusted private network; read [SECURITY.md](../../SECURITY.md)
-before LAN use.
+[Security guidance](../../SECURITY.md)
 
 ## 2. Supported scope
 

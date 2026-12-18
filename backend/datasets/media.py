@@ -15,7 +15,7 @@ from weakref import WeakValueDictionary
 
 import numpy as np
 
-from compat import replace_file, subprocess_options
+from compat import replace_file
 
 
 _video_locks: WeakValueDictionary[Path, threading.Lock] = WeakValueDictionary()
@@ -104,7 +104,7 @@ def stream_to_mp4(
     count = 0
     # A stderr PIPE can fill and deadlock the producer while it feeds stdin.
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors, **subprocess_options()
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errors
     ) as process:
         assert process.stdin is not None
         broken = False

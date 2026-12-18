@@ -57,41 +57,15 @@ Run Embodit under a dedicated, least-privileged operating-system account when
 the workstation, browser profile, or local users are not fully trusted. Do not
 run it as root.
 
-### LAN mode and path confinement
+### Windows forwarding and authentication
 
-When `EMBODY_HOST` is non-loopback and `EMBODIT_SANDBOX` is unset,
-`embodit.sh` automatically enables path confinement. Client-supplied dataset,
-input, output, and sidecar paths are then restricted to the selected data root.
-This does not move internal service state, caches, QC reports, or deployment
-configuration into that root; those remain under their configured private
-directories.
+Keep the web listener on Linux loopback. Use the [Windows forwarding command](docs/deployment/quickstart.md) for browser access and the robot SSH bridge. Limit SSH forwarding to trusted accounts, keep `GatewayPorts no` and verify host identities. Use a dedicated Linux credential for robot SSH. Keep Windows SSH keys on Windows. Processes on the same host can reach loopback listeners, including the model endpoint. Use a trusted Linux environment.
 
-Do not disable confinement on a non-loopback listener unless every authenticated
-user is trusted with the service account's filesystem permissions. Symlinks and
-mounts inside a data root should also be treated as part of the trusted data
-layout.
-
-### Authentication and transport security
-
-Embodit uses a bearer token. The browser exchanges the first `?token=...` URL
-for a 30-day HttpOnly, SameSite=Lax cookie. API clients may use the
-`X-LeRobot-Token` header. Possession of the token authorizes both data operations
-and deployment-control APIs.
-
-The built-in server provides HTTP, not TLS. Do not expose it directly to the
-public Internet. For access beyond a trusted private network:
-
-- place it behind a correctly configured TLS reverse proxy or private VPN;
-- restrict source networks with a firewall and additional access control;
-- keep path confinement enabled;
-- ensure the application sees HTTPS when Secure-cookie behavior is expected;
-- prevent query-string tokens from entering proxy, browser-history, analytics,
-  screenshot, and support-bundle logs;
-- rotate the token after suspected disclosure by stopping the service and
-  replacing the configured/state token before restart.
-
-`EMBODY_PUBLIC_HOST` only changes the URL printed by the launcher. It does not
-configure DNS, TLS, proxy trust, or firewall policy.
+The browser exchanges the private `?token=...` URL for a 30-day HttpOnly cookie.
+API clients can use `X-LeRobot-Token`. Either grants data and deployment access.
+Keep URLs out of chat, screenshots, history exports and logs. Stop the server
+and rotate the token if it leaks. Set `EMBODIT_SANDBOX=1` to confine data paths.
+Treat mounts under the selected root as trusted.
 
 ## Credentials and Sensitive State
 
@@ -174,8 +148,7 @@ redaction, and auditable stop/recovery paths.
 
 ## 中文摘要
 
-Embodit 默认使用 HTTP Bearer Token，不应直接暴露在公网。局域网使用时请
-保持路径沙箱开启，并通过 TLS 反向代理、VPN、防火墙和最小权限限制访问。
+Embodit 默认使用 HTTP Bearer Token，不应直接暴露在公网。通过 Windows OpenSSH 转发访问 Linux 回环端口。启用路径沙箱并保护登录链接和本体密钥。
 配置、Recipe、模型代码和 Checkpoint 都应视为可执行的可信资产。软件急停不能替代
 独立的硬件急停与设备安全流程。漏洞请通过 GitHub Security 页面私密报告，不要在
 公开 Issue 中提供利用细节、密钥或真实设备信息。

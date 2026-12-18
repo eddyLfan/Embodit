@@ -104,7 +104,6 @@ from deploy.recipe import (  # noqa: E402
 )
 from deploy.store import DeploymentConfigStore, RecipeStore  # noqa: E402
 from deploy.transport import (  # noqa: E402
-    LocalCommandRunner,
     RecipeSshRunner,
     require_remote_ok,
 )
@@ -349,8 +348,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
 
     def sandboxed(raw: str | Path, *, what: str = "路径") -> Path:
         """Resolve a client-supplied path; confine to browse_root only when
-        EMBODIT_SANDBOX=1 is set. ``embodit.sh`` enables it automatically for
-        non-loopback listeners; direct app launches may opt in explicitly."""
+        EMBODIT_SANDBOX=1 is set."""
         resolved = Path(raw).expanduser().resolve()
         if settings.SANDBOX_PATHS and not is_inside(browse_root, resolved):
             raise HTTPException(status_code=403, detail=f"{what}超出允许的根目录：{browse_root}")
@@ -494,8 +492,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
         return {
             "ok": True,
             "browseRoot": str(browse_root),
-            "pathStyle": "windows" if os.name == "nt" else "posix",
-            "drives": [] if settings.SANDBOX_PATHS else local_drives(),
+            "pathStyle": "posix",
             "supportedFormats": list(SUPPORTED_FORMATS),
             "formatLabels": FORMAT_LABELS,
             "pathSandbox": {"enabled": settings.SANDBOX_PATHS, "root": str(browse_root)},
@@ -1207,8 +1204,9 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
                 "composableDeployment": True,
                 "managedSshTunnel": True,
                 "remoteSystemd": True,
-                "localModelHost": os.name != "nt",
-                "localRobotHost": os.name != "nt",
+                "localModelHost": True,
+                "localRobotHost": False,
+                "windowsBridge": True,
                 "rosReadiness": True,
                 "continuousLoop": True,
                 "recording": True,
@@ -1248,15 +1246,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
             if config.kind != "robot":
                 raise ValueError("连接检测仅接受本体配置")
             check_root = deploy_root / "connection-checks" / config.config_id
-            runner = (
-                LocalCommandRunner()
-                if config.host.connection == "local"
-                else RecipeSshRunner(
-                    config.host,
-                    check_root / "known_hosts",
-                    check_root / "askpass",
-                )
-            )
+            runner = RecipeSshRunner(config.host, check_root / "known_hosts", check_root / "askpass")
             result = require_remote_ok(
                 runner.run(
                     [
@@ -1273,11 +1263,6 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
                 "连接本体",
             )
             probe = json.loads(result.stdout)
-            if config.host.connection == "local" and probe["user"] != config.host.user:
-                raise ValueError(
-                    f"本地本体主机 user={config.host.user} "
-                    f"与 Embodit 运行用户 {probe['user']} 不一致"
-                )
             return {
                 "connected": True,
                 "configId": config.config_id,
@@ -1812,16 +1797,6 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
     return app
 
 
-def local_drives() -> list[str]:
-    """List Windows drive letters without probing removable or network storage."""
-    if os.name != "nt":
-        return []
-    import ctypes
-
-    mask = ctypes.windll.kernel32.GetLogicalDrives()
-    return [f"{chr(65 + index)}:\\" for index in range(26) if mask & (1 << index)]
-
-
 def existing_root(path: Path) -> Path:
     resolved = path.expanduser().resolve()
     if not resolved.is_dir():
@@ -1844,40 +1819,27 @@ def default_review_path(dataset: Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", choices=["127.0.0.1", "localhost"], default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--browse-root", type=Path, default=Path.cwd())
-    parser.add_argument("--token", required=True)
+    auth = parser.add_mutually_exclusive_group(required=True)
+    auth.add_argument("--token")
+    auth.add_argument("--token-file", type=Path)
     args = parser.parse_args()
-    serve(args.token, args.browse_root, args.host, args.port)
+    token = args.token_file.read_text().strip() if args.token_file else args.token
+    if not token:
+        parser.error("Empty token")
+    serve(token, args.browse_root, args.host, args.port)
 
 
-def serve(
-    token: str, browse_root: Path, host: str, port: int, *,
-    announce: bool = False, open_browser: bool = False,
-) -> None:
-    loopback_hosts = {"127.0.0.1", "localhost", "::1"}
-    if "EMBODIT_SANDBOX" not in os.environ and host not in loopback_hosts:
-        settings.SANDBOX_PATHS = True
-        print(
-            f"path guard enabled automatically for non-loopback listener {host}",
-            file=sys.stderr,
-        )
-    elif not settings.SANDBOX_PATHS and host not in loopback_hosts:
-        print(
-            "WARNING: path guard is explicitly disabled on a non-loopback listener; "
-            "authenticated clients can access paths allowed by the service account",
-            file=sys.stderr,
-        )
+def serve(token: str, browse_root: Path, host: str, port: int) -> None:
     # Migrate old cache folders and apply bounded retention once per service
     # start. Maintenance failures should not make datasets unavailable.
     try:
         from cache_manager import cleanup as cleanup_cache
         from cache_manager import maintain
 
-        # Windows keeps its own cache. Never migrate a side-by-side Linux
-        # checkout's job history into a native Windows service.
-        maintenance = cleanup_cache("auto") if os.name == "nt" else maintain()
+        maintenance = maintain()
         if maintenance.get("removed") or (maintenance.get("migration") or {}).get("moved"):
             print(
                 "cache maintenance:",
@@ -1914,22 +1876,7 @@ def serve(
         print(f"cache maintenance warning: {type(error).__name__}: {error}", file=sys.stderr)
     web_root = Path(__file__).resolve().parent.parent / "web"
     app = build_app(token, browse_root, web_root)
-    if not announce:
-        uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
-        return
-
-    # Reserve the listener before opening a URL which carries a login token.
-    config = uvicorn.Config(app, host=host, port=port, log_level="warning", access_log=False)
-    with config.bind_socket() as listener:
-        listener.listen(config.backlog)
-        port = listener.getsockname()[1]
-        url = f"http://{host}:{port}/?{urlencode({'token': token})}"
-        print(f"Embodit   {browse_root}\n{url}\nCtrl+C to stop. Keep this link private.", flush=True)
-        if open_browser:
-            import webbrowser
-
-            webbrowser.open(url)
-        uvicorn.Server(config).run(sockets=[listener])
+    uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
 
 
 if __name__ == "__main__":

@@ -20,10 +20,7 @@ priority over feature volume.
 
 ## Development Setup
 
-Use Linux or Windows, Python 3.10+, `uv`, Git and Node.js 20+ for frontend checks.
-On Windows set `$env:UV_PROJECT_ENVIRONMENT = '.venv-windows'` and
-`$env:PYTHONUTF8 = '1'` in PowerShell before syncing. Start the workbench
-with `.\embodit.cmd`. The managed robot runtime tests require Linux.
+Use Linux, Python 3.10+, `uv`, Git and Node.js 20+ for frontend checks. Windows needs only OpenSSH and a browser.
 
 ```bash
 git clone https://github.com/eddyLfan/Embodit.git

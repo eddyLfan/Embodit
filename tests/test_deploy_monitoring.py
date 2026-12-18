@@ -221,7 +221,6 @@ def test_project_discovery_stops_at_first_match_and_respects_priority(tmp_path):
     project.mkdir()
     model = {
         "kind": "model", "config_id": "policy", "entrypoint": "policy:Policy", "checkpoint": "/path",
-        "host": {"connection": "local", "address": "127.0.0.1", "user": "test"},
     }
     (project / "0.json").write_text(json.dumps({**model, "config_id": "other"}), encoding="utf-8")
     for filename, name in (("a", "first"), ("b", "duplicate")):
@@ -235,55 +234,26 @@ def test_project_discovery_stops_at_first_match_and_respects_priority(tmp_path):
     assert store.get_discovered("policy")["name"] == "duplicate"
 
 
-def test_windows_transport_rejects_incompatible_targets_before_start(tmp_path, recipe, monkeypatch):
-    monkeypatch.setattr(transport, "_WINDOWS", True)
-    monkeypatch.setattr(threading.Thread, "start", lambda *_: pytest.fail("unexpected launch"))
-    registry = OrchestrationRegistry(tmp_path)
-    rejected = registry.create(recipe)
-    with pytest.raises(ValueError, match="SSH 密钥"):
-        rejected.start()
-    assert registry.list(active_only=True) == []
-
-    # A remote model can remain loaded for offline evaluation even when a
-    # local Linux-only robot configuration cannot run on this machine.
-    recipe["hosts"]["robot"] = {"connection": "local", "user": "local", "address": "localhost"}
-    recipe["hosts"]["model"]["auth"] = {"type": "key", "identity_file": str(tmp_path / "test.key")}
-    item = registry.create(recipe)
-    item.state = OrchestrationState.MODEL_READY
-    item.components["model"]["active"] = True
-    with pytest.raises(ValueError, match="Linux/systemd"):
-        item.connect_robot()
-    assert item.state == OrchestrationState.MODEL_READY
-    assert item.components["model"]["active"]
-    recipe["hosts"]["model"] = recipe["hosts"]["robot"]
-    with pytest.raises(ValueError, match="Linux/systemd"):
-        item.switch_model(recipe)
-    assert item.state == OrchestrationState.MODEL_READY
-
-
-def test_windows_ssh_key_transport_quotes_paths_without_posix_helpers(tmp_path, recipe, monkeypatch):
-    monkeypatch.setattr(transport, "_WINDOWS", True)
+def test_linux_robot_transport_quotes_paths_and_obeys_pins(tmp_path, recipe):
     identity = tmp_path / "fake identity"
     identity.write_text("test fixture", encoding="utf-8")
-    model = recipe["hosts"]["model"]
+    model = recipe["hosts"]["robot"]
     model["auth"] = {"type": "key", "identity_file": str(identity)}
     model["host_key_policy"] = "strict"
     runner = transport.RecipeSshRunner(
-        parse_recipe(recipe).hosts["model"], tmp_path / "known hosts", tmp_path / "askpass",
+        parse_recipe(recipe).hosts["robot"], tmp_path / "known hosts", tmp_path / "askpass",
     )
     with patch.object(transport.subprocess, "run") as run:
         run.return_value = transport.subprocess.CompletedProcess([], 0, b"ok", b"")
         result = runner.run(["python3", "-c", "print(1)"])
     args = run.call_args.args[0]
     assert result.stdout == "ok"
-    assert args[0] == "ssh.exe"
-    assert "ControlMaster=auto" not in args
+    assert args[0] == "ssh" and "robot@127.0.0.1" in args
+    assert "ControlMaster=auto" in args
     assert "BatchMode=yes" in args and "StrictHostKeyChecking=yes" in args
     assert f'UserKnownHostsFile="{runner.known_hosts.as_posix()}"' in args
     assert args[args.index("-i") + 1] == str(identity)
     assert args[-1] == "python3 -c 'print(1)'"
-    if os.name == "nt":
-        assert run.call_args.kwargs["creationflags"] == transport.subprocess.CREATE_NO_WINDOW
 
 
 def test_private_file_refuses_hardlinked_config(tmp_path):

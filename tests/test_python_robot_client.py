@@ -35,8 +35,6 @@ from deploy.assets.python_robot_client import (
 ASSET_PATH = Path(__file__).resolve().parents[1] / "backend" / "deploy" / "assets" / "python_robot_client.py"
 
 
-# These tests execute the managed Linux agent itself. The Windows
-# workbench controls that process remotely and never replaces its watchdog.
 requires_robot_runtime = pytest.mark.skipif(
     not hasattr(signal, "setitimer"), reason="Managed robot runtime requires POSIX interval timers"
 )

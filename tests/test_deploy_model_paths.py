@@ -17,14 +17,9 @@ CONFIG = Path(__file__).resolve().parents[1] / "config" / "deployment"
 
 def _runner_config(tmp_path, model):
     robot = json.loads((CONFIG / "robot.example.json").read_text(encoding="utf-8"))
-    for component, name in ((robot, "robot"), (model, "model")):
-        component["host"] = {
-            "connection": "ssh", "address": f"{name}.example", "user": name,
-            "auth": {"type": "key", "identity_file": str(tmp_path / f"{name}.key")},
-        }
     recipe = compose_recipe(robot, model)
     session = DeploymentOrchestration(recipe, tmp_path, runner_factory=lambda *_: None)
-    manager = Mock(spec=["start", "write_file"], deployment_dir="/home/model/.embodit/test")
+    manager = Mock(spec=["prepare", "start", "write_file"], instance_id="test", deployment_dir="/home/model/.embodit/test")
     session._managers["model"] = manager
     session._start_model()
     assert manager.start.call_args.args[1].workdir == recipe.model.workdir

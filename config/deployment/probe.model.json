@@ -1,0 +1,7 @@
+{
+  "kind": "model",
+  "config_id": "workspace-probe",
+  "name": "Linux ↔ Windows ↔ Robot · CPU probe",
+  "entrypoint": "__main__:ConnectivityProbe",
+  "checkpoint": "synthetic"
+}

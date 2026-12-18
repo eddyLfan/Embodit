@@ -1,7 +1,6 @@
 import io
 import importlib.util
 import json
-import os
 import threading
 import time
 from pathlib import Path
@@ -46,10 +45,6 @@ def raw_recipe() -> dict:
     raw = json.loads(RECIPE_PATH.read_text(encoding="utf-8"))
     # Keep credential and path behavior tests independent from the safe public
     # example values. The committed Recipe intentionally contains no secrets.
-    raw["hosts"]["model"]["auth"] = {
-        "type": "password",
-        "password": "CHANGE_ME_MODEL_PASSWORD",
-    }
     raw["hosts"]["robot"]["auth"] = {
         "type": "password",
         "password": "CHANGE_ME_ROBOT_PASSWORD",
@@ -104,6 +99,11 @@ class FakeRunner:
 
 
 class CapturingManager:
+    instance_id = "test-instance"
+
+    def prepare(self):
+        pass
+
     deployment_dir = "/root/.embodit/deployments/robot-a-vla"
 
     def __init__(self):
@@ -146,11 +146,9 @@ class HarnessOrchestration(DeploymentOrchestration):
     def _precheck(self): self._called("precheck")
     def _precheck_model_only(self):
         self._called("precheck")
-        self._model_home = "/home/model"
     def _precheck_robot_only(self):
         self._called("robot_precheck")
         self._robot_home = "/home/robot"
-    def _ensure_tunnel_credentials(self): self._called("tunnel_credentials")
     def _start_model(self): self._called("model")
     def _wait_model_health(self): self._called("model_health")
     def _start_tunnel(self): self._called("tunnel")
@@ -210,8 +208,8 @@ def test_recipe_can_be_split_and_recomposed_from_independent_configs() -> None:
 
     recipe = compose_recipe(robot, model, deployment_id="robot-a--vla-a", name="Robot A + VLA A")
     assert recipe.deployment_id == "robot-a--vla-a"
-    assert recipe.hosts["robot"].address == raw_recipe()["hosts"]["robot"]["address"]
-    assert recipe.hosts["model"].address == raw_recipe()["hosts"]["model"]["address"]
+    assert recipe.hosts["robot"].address == recipe.hosts["model"].address == "127.0.0.1"
+    assert recipe.hosts["robot"].port == 2222
     assert recipe.robot.host == "robot"
     assert recipe.robot.client.host == "robot"
     assert recipe.model.host == "model"
@@ -245,10 +243,10 @@ def test_separate_component_examples_compose_without_recipe_internal_references(
 
     recipe = compose_recipe(robot, model)
     assert model.host.connection == "local"
-    assert model.host.auth is None
+    assert "auth" not in model.host.model_dump()
     assert recipe.hosts["model"].connection == "local"
     assert recipe.deployment_id == "robot-a--my-vla"
-    assert recipe.tunnel.local_port == 8000
+    assert recipe.tunnel.local_port == 8001
     assert recipe.tunnel.remote_port == 8000
 
 
@@ -275,14 +273,13 @@ def test_robot_config_can_be_freely_paired_with_a_different_model() -> None:
     second_model = first_model.model_copy(deep=True)
     second_model.config_id = "vla-b"
     second_model.name = "VLA B"
-    second_model.host.address = "192.0.2.199"
     second_model.model.checkpoint = "/root/checkpoints/vla-b"
     second_model.endpoint.port = 8100
 
     recipe = compose_recipe(robot, second_model)
     assert recipe.deployment_id == "robot-a--vla-b"
     assert recipe.hosts["robot"].address == robot.host.address
-    assert recipe.hosts["model"].address == "192.0.2.199"
+    assert recipe.hosts["model"].address == "127.0.0.1"
     assert recipe.model.checkpoint == "/root/checkpoints/vla-b"
     assert recipe.tunnel.local_port == robot.tunnel.local_port
     assert recipe.tunnel.remote_port == 8100
@@ -295,49 +292,20 @@ def test_recipe_rejects_tunnel_that_does_not_start_on_robot() -> None:
         parse_recipe(raw)
 
 
-def test_recipe_accepts_local_robot_host_without_ssh_auth() -> None:
+def test_recipe_and_component_reject_local_robot() -> None:
     raw = raw_recipe()
-    raw["hosts"]["robot"]["connection"] = "local"
-    raw["hosts"]["robot"].pop("auth")
-    recipe = parse_recipe(raw)
-    assert recipe.hosts["robot"].connection == "local"
-    assert recipe.hosts["robot"].auth is None
-
-
-def test_robot_component_config_accepts_local_host() -> None:
-    raw = json.loads(ROBOT_CONFIG_PATH.read_text(encoding="utf-8"))
-    raw["host"] = {
-        "connection": "local",
-        "address": "127.0.0.1",
-        "user": "embodit",
-        "service_manager": "user",
-    }
-    robot = parse_robot_config(raw)
-    assert robot.host.connection == "local"
-    assert robot.host.auth is None
-
-
-def test_all_local_recipe_allows_direct_endpoint_without_second_port() -> None:
-    raw = raw_recipe()
-    for name in ("robot", "model"):
-        raw["hosts"][name] = {
-            "connection": "local",
-            "address": "127.0.0.1",
-            "user": "embodit",
-            "service_manager": "user",
-        }
-    assert parse_recipe(raw).tunnel.local_port == raw["tunnel"]["remote_port"]
-
-    raw["tunnel"]["local_port"] = raw["tunnel"]["remote_port"] + 1
-    recipe = parse_recipe(raw)
-    assert recipe.hosts["robot"].connection == "local"
-    assert recipe.hosts["model"].connection == "local"
+    raw["hosts"]["robot"] = {"connection": "local"}
+    with pytest.raises(ValueError, match="Windows"):
+        parse_recipe(raw)
+    robot = json.loads(ROBOT_CONFIG_PATH.read_text())
+    with pytest.raises(ValueError, match="Windows"):
+        parse_robot_config({**robot, "host": raw["hosts"]["robot"]})
 
 
 def test_local_model_host_rejects_unused_ssh_auth() -> None:
     raw = json.loads(MODEL_CONFIG_PATH.read_text(encoding="utf-8"))
-    raw["host"]["auth"] = {"type": "password", "password": "unused"}
-    with pytest.raises(ValueError, match="不能配置 SSH auth"):
+    raw["host"] = {"connection": "local", "auth": {"type": "password", "password": "unused"}}
+    with pytest.raises(ValueError, match="auth"):
         parse_model_config(raw)
 
 
@@ -346,7 +314,6 @@ def test_recipe_redaction_removes_plaintext_passwords() -> None:
     raw["model"]["environment"]["MODEL_API_TOKEN"] = "sensitive"
     raw["model"]["load_kwargs"]["access_token"] = "also-sensitive"
     redacted = redact_recipe(raw)
-    assert redacted["hosts"]["model"]["auth"]["password"] == "********"
     assert redacted["hosts"]["robot"]["auth"]["password"] == "********"
     assert "CHANGE_ME" not in json.dumps(redacted)
     assert redacted["model"]["environment"]["MODEL_API_TOKEN"] == "********"
@@ -756,9 +723,6 @@ def test_python_robot_adapter_examples_are_valid() -> None:
         "host": "robot",
         **json.loads(PYTHON_ADAPTER_CLIENT_PATH.read_text(encoding="utf-8")),
     }
-    if os.name == "nt":
-        adapter = raw["robot"]["client"]["config"]["adapter"]
-        adapter["source_file"] = str(PYTHON_ADAPTER_SOURCE_PATH.parent / Path(adapter["source_file"]).name)
     recipe = parse_recipe(raw)
     assert recipe.robot.client.builtin == "python_adapter"
     compile(PYTHON_ADAPTER_SOURCE_PATH.read_text(encoding="utf-8"), str(PYTHON_ADAPTER_SOURCE_PATH), "exec")
@@ -776,7 +740,7 @@ def test_recipe_store_uses_private_permissions(tmp_path: Path) -> None:
     description = store.save(raw_recipe())
     path = tmp_path / "recipes" / "robot-a-vla.json"
     assert description["version"] == 2
-    assert store.get("robot-a-vla")["hosts"]["model"]["auth"]["password"]
+    assert store.get("robot-a-vla")["hosts"]["robot"]["auth"]["password"]
     assert is_private(path)
     assert is_private(path.parent)
 
@@ -834,22 +798,17 @@ def test_component_config_store_discovers_project_configs_and_saved_override(tmp
 
 
 def test_password_ssh_transport_keeps_password_out_of_argv(tmp_path: Path) -> None:
-    host = parse_recipe(raw_recipe()).hosts["model"]
+    host = parse_recipe(raw_recipe()).hosts["robot"]
     runner = RecipeSshRunner(host, tmp_path / "known_hosts", tmp_path / "askpass")
-    if os.name == "nt":
-        with pytest.raises(ValueError, match="SSH 密钥"):
-            runner.base_command()
-        assert not (tmp_path / "askpass" / "ssh-askpass").exists()
-        return
     command, environment = runner.base_command()
-    assert "CHANGE_ME_MODEL_PASSWORD" not in " ".join(command)
-    assert environment["EMBODIT_RECIPE_SSH_PASSWORD"] == "CHANGE_ME_MODEL_PASSWORD"
+    assert "CHANGE_ME_ROBOT_PASSWORD" not in " ".join(command)
+    assert environment["EMBODIT_RECIPE_SSH_PASSWORD"] == "CHANGE_ME_ROBOT_PASSWORD"
     assert environment["SSH_ASKPASS_REQUIRE"] == "force"
     assert any("ControlMaster=auto" in item for item in command)
 
 
 def test_password_ssh_transport_can_execute_with_resolved_auth(tmp_path: Path, monkeypatch) -> None:
-    host = parse_recipe(raw_recipe()).hosts["model"]
+    host = parse_recipe(raw_recipe()).hosts["robot"]
     runner = RecipeSshRunner(host, tmp_path / "known_hosts", tmp_path / "askpass")
     captured = {}
 
@@ -864,23 +823,14 @@ def test_password_ssh_transport_can_execute_with_resolved_auth(tmp_path: Path, m
         return Completed()
 
     monkeypatch.setattr("deploy.transport.subprocess.run", fake_run)
-    if os.name == "nt":
-        with pytest.raises(ValueError, match="SSH 密钥"):
-            runner.run(["python3", "-c", "print('ok')"])
-        assert not captured
-        return
     result = runner.run(["python3", "-c", "print('ok')"])
     assert result.stdout == "ok\n"
     assert captured["kwargs"]["start_new_session"] is True
-    assert "CHANGE_ME_MODEL_PASSWORD" not in " ".join(captured["command"])
+    assert "CHANGE_ME_ROBOT_PASSWORD" not in " ".join(captured["command"])
 
 
 def test_local_runner_executes_model_commands_without_ssh() -> None:
     runner = LocalCommandRunner()
-    if os.name == "nt":
-        with pytest.raises(ValueError, match="Linux/systemd"):
-            runner.run(["python3", "-c", "print('test')"])
-        return
     result = runner.run(
         ["python3", "-c", "import sys; print(sys.stdin.buffer.read().decode().upper())"],
         input_data=b"embodit",
@@ -897,21 +847,9 @@ def test_orchestration_uses_local_runner_for_local_model(tmp_path: Path) -> None
     assert isinstance(orchestration.robot_runner, RecipeSshRunner)
 
 
-def test_orchestration_uses_local_runner_for_local_robot(tmp_path: Path) -> None:
-    raw = raw_recipe()
-    raw["hosts"]["robot"] = {
-        "connection": "local",
-        "address": "127.0.0.1",
-        "user": "embodit",
-        "service_manager": "user",
-    }
-    orchestration = DeploymentOrchestration(parse_recipe(raw), tmp_path)
-    assert isinstance(orchestration.robot_runner, LocalCommandRunner)
-    assert isinstance(orchestration.model_runner, RecipeSshRunner)
-
-
 def test_remote_wrapper_enables_nounset_after_sourcing_setup() -> None:
-    script = RemoteServiceManager._wrapper(
+    from deploy.services import service_wrapper
+    script = service_wrapper(
         CommandSpec(command=["/usr/bin/true"], setup=["/opt/ros/noetic/setup.bash"]),
         {},
     )
@@ -1003,42 +941,6 @@ def test_ros_topic_observability_checks_topics_in_parallel(tmp_path: Path) -> No
     assert peak == 3
 
 
-def test_tunnel_credential_python_snippets_are_valid(tmp_path: Path) -> None:
-    class CredentialRunner:
-        def __init__(self, host_name: str):
-            self.host_name = host_name
-            self.calls = []
-
-        def run(self, args, **kwargs):
-            self.calls.append((args, kwargs))
-            if args[:2] == ["python3", "-c"]:
-                compile(args[2], f"<{self.host_name}-credential-script>", "exec")
-                if "ssh-keygen" in args[2]:
-                    return RemoteResult(0, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKey test\n")
-            return RemoteResult(0, "")
-
-    runners = {}
-
-    def runner_factory(name, _host):
-        runners[name] = CredentialRunner(name)
-        return runners[name]
-
-    orchestration = DeploymentOrchestration(
-        parse_recipe(raw_recipe()),
-        tmp_path,
-        runner_factory=runner_factory,
-    )
-    orchestration._robot_home = "/home/robot"
-    orchestration._model_home = "/home/model"
-    orchestration._ensure_tunnel_credentials()
-
-    model_installer = runners[orchestration.model_host_name].calls[0]
-    assert model_installer[1]["input_data"].startswith(b'restrict,port-forwarding,permitopen="')
-    robot_scripts = [call[0][2] for call in runners[orchestration.robot_host_name].calls]
-    assert any("ssh-keygen" in script for script in robot_scripts)
-    assert any("ssh-keyscan" in script for script in robot_scripts)
-
-
 def test_orchestration_runs_fixed_order_and_finishes_in_dry_run(tmp_path: Path) -> None:
     orchestration = HarnessOrchestration(
         parse_recipe(raw_recipe()),
@@ -1049,7 +951,7 @@ def test_orchestration_runs_fixed_order_and_finishes_in_dry_run(tmp_path: Path) 
     orchestration._thread.join(timeout=2)
     assert orchestration.state == OrchestrationState.DRY_RUN
     assert orchestration.calls == [
-        "precheck", "tunnel_credentials", "model", "model_health", "tunnel", "tunnel_health",
+        "precheck", "model", "model_health", "tunnel", "tunnel_health",
         "ros", "ros_readiness", "power_on", "initial_pose", "client", "client_health", "monitor",
     ]
     assert all(step["status"] == "passed" for step in orchestration.steps)
@@ -1089,7 +991,7 @@ def test_orchestration_can_prepare_model_then_start_prompted_dry_run(tmp_path: P
     assert orchestration.state == OrchestrationState.DRY_RUN
     assert orchestration.recipe.robot.client.config["task_prompt"] == "pick up the red block"
     assert orchestration.calls == [
-        "precheck", "model", "model_health", "robot_precheck", "tunnel_credentials", "tunnel", "tunnel_health",
+        "precheck", "model", "model_health", "robot_precheck", "tunnel", "tunnel_health",
         "ros", "ros_readiness", "power_on", "initial_pose", "client", "client_health", "monitor",
     ]
 
@@ -1144,7 +1046,7 @@ def test_robot_observation_can_prepare_model_then_upgrade_to_dry_run(tmp_path: P
     assert orchestration.recipe.robot.client.config["task_prompt"] == "pick the object"
     assert orchestration.calls == [
         "precheck", "model", "model_health", "observation_client_stop",
-        "tunnel_credentials", "tunnel", "tunnel_health", "client", "client_health", "monitor",
+        "tunnel", "tunnel_health", "client", "client_health", "monitor",
     ]
 
 
@@ -1188,33 +1090,6 @@ def test_robot_observation_can_switch_model_without_dropping_robot(tmp_path: Pat
     assert previous_manager.stopped == ["model"]
     assert orchestration.recipe.model.checkpoint == "/root/checkpoints/model-b"
     assert orchestration.calls == ["precheck", "model", "model_health"]
-
-
-def test_tunnel_credentials_lazily_resolve_missing_host_homes(tmp_path: Path) -> None:
-    orchestration = DeploymentOrchestration(
-        parse_recipe(python_adapter_recipe()),
-        tmp_path,
-        runner_factory=lambda _name, _host: FakeRunner(),
-    )
-    homes = []
-
-    class HomeManager:
-        def __init__(self, home):
-            self._home = home
-
-        def home(self):
-            homes.append(self._home)
-            return self._home
-
-    orchestration._managers[orchestration.robot_host_name] = HomeManager("/home/robot")
-    orchestration._managers[orchestration.model_host_name] = HomeManager("/home/model")
-
-    with pytest.raises(RuntimeError):
-        orchestration._ensure_tunnel_credentials()
-
-    assert orchestration._robot_home == "/home/robot"
-    assert orchestration._model_home == "/home/model"
-    assert homes == ["/home/robot", "/home/model"]
 
 
 def test_switching_to_same_active_model_reuses_service(tmp_path: Path) -> None:
@@ -1774,7 +1649,8 @@ def test_failed_dry_run_returns_to_model_ready_without_stopping_model(tmp_path: 
 
     assert orchestration.state == OrchestrationState.MODEL_READY
     assert "failed at client_health" in orchestration.last_error
-    assert robot_manager.stopped == ["client", "ros", "tunnel"]
+    assert robot_manager.stopped == ["client", "ros"]
+    assert not orchestration.components["tunnel"]["active"]
     assert model_manager.stopped == []
     assert orchestration.components["model"]["active"] is True
 
@@ -1965,7 +1841,8 @@ def test_disconnect_request_returns_progress_before_remote_stop_finishes(tmp_pat
     snapshot = orchestration.snapshot()
     assert snapshot["state"] == "model_ready"
     assert snapshot["currentStep"] is None
-    assert manager.stopped == [["client", "ros", "tunnel"]]
+    assert manager.stopped == [["client", "ros"]]
+    assert not snapshot["components"]["tunnel"]["active"]
     assert snapshot["components"]["model"]["active"] is True
 
 
@@ -2093,7 +1970,7 @@ def test_python_adapter_runtime_is_materialized_on_robot(tmp_path: Path) -> None
     assert control_mode == 0o600
     assert config_mode == 0o600
     assert generated["task_prompt"] == "move the object"
-    assert generated["model"]["endpoint"] == "http://127.0.0.1:8000"
+    assert generated["model"]["endpoint"] == "http://127.0.0.1:8001"
     assert generated["preview_status_path"].endswith("/python_robot_client.preview.json")
     assert generated["runtime_control_path"].endswith("/python_robot_client.control.json")
     assert generated["adapter"]["source_path"].endswith("/python_adapter")
@@ -2114,7 +1991,7 @@ def test_python_model_runner_is_materialized_on_model_host(tmp_path: Path) -> No
     orchestration._managers["model"] = manager
     orchestration._start_model()
 
-    assert any(path.endswith("model_runner.py") for path in manager.files)
+    assert Path(manager.started[1].command[1]).samefile(PROJECT_ROOT / "backend/deploy/assets/model_runner.py")
     config_payload, config_mode = next(
         value for path, value in manager.files.items() if path.endswith("model_runner.json")
     )
@@ -2160,7 +2037,7 @@ def test_checkpoint_provider_is_materialized_with_pinned_adapter(
     orchestration._managers["model"] = manager
     orchestration._start_model()
 
-    assert any(path.endswith("model_adapters.py") for path in manager.files)
+    assert Path(manager.started[1].command[1]).with_name("model_adapters.py").is_file()
     config_payload = next(
         payload for path, (payload, _mode) in manager.files.items() if path.endswith("model_runner.json")
     )
@@ -2184,7 +2061,7 @@ def test_api_validates_saves_and_serves_recipe_example(tmp_path: Path, monkeypat
     checked = validate(DeploymentRecipeRequest(recipe=raw_recipe()))
     assert checked["valid"] is True
     assert checked["version"] == 2
-    assert checked["recipe"]["hosts"]["model"]["auth"]["password"] == "********"
+    assert checked["recipe"]["hosts"]["robot"]["auth"]["password"] == "********"
     assert save(DeploymentRecipeRequest(recipe=raw_recipe()))["recipe"]["version"] == 2
     assert list_recipes()["recipes"][0]["version"] == 2
     assert example("recipe")["recipe"]["version"] == 2
@@ -2197,9 +2074,9 @@ def test_orchestration_offline_inference_uses_resident_model_endpoint(tmp_path: 
         def __init__(self):
             self.call = None
 
-        def run(self, args, **kwargs):
-            self.call = (args, kwargs)
-            return RemoteResult(0, json.dumps({"action": {"values": [[1.0, 2.0]]}}))
+        def request(self, port, path, **kwargs):
+            self.call = (port, path, kwargs)
+            return {"action": {"values": [[1.0, 2.0]]}}
 
     recipe = raw_recipe()
     recipe["model"]["startup_timeout_s"] = 600
@@ -2209,18 +2086,17 @@ def test_orchestration_offline_inference_uses_resident_model_endpoint(tmp_path: 
         runner_factory=lambda _name, _host: FakeRunner(),
     )
     runner = OfflineInferenceRunner()
-    orchestration._runners[orchestration.model_host_name] = runner
+    orchestration.model_manager.request = runner.request
     orchestration.state = OrchestrationState.MODEL_READY
     orchestration.components["model"]["active"] = True
 
     result = orchestration.infer_observations({"observation.state": [0.1, 0.2]})
 
     assert result["action"]["values"] == [[1.0, 2.0]]
-    args, kwargs = runner.call
-    assert f"http://127.0.0.1:{orchestration.recipe.tunnel.remote_port}/infer" in args
-    assert float(args[-2]) == 30.0
-    assert kwargs["timeout"] == 35.0
-    request = json.loads(kwargs["input_data"])
+    port, path, kwargs = runner.call
+    assert (port, path) == (orchestration.recipe.tunnel.remote_port, "/infer")
+    assert kwargs["timeout"] == 30.0
+    request = json.loads(kwargs["payload"])
     assert request["mode"] == "offline_evaluation"
     assert request["sequence"] == 0
     assert request["context"]["episode_id"]
@@ -2238,11 +2114,11 @@ def test_orchestration_offline_inference_is_single_flight_and_blocks_robot_start
         def __init__(self):
             self.calls = 0
 
-        def run(self, _args, **_kwargs):
+        def request(self, *_args, **_kwargs):
             self.calls += 1
             started.set()
             assert release.wait(timeout=2)
-            return RemoteResult(0, json.dumps({"action": {"values": [[1.0, 2.0]]}}))
+            return {"action": {"values": [[1.0, 2.0]]}}
 
     orchestration = DeploymentOrchestration(
         parse_recipe(raw_recipe()),
@@ -2250,7 +2126,7 @@ def test_orchestration_offline_inference_is_single_flight_and_blocks_robot_start
         runner_factory=lambda _name, _host: FakeRunner(),
     )
     runner = BlockingInferenceRunner()
-    orchestration._runners[orchestration.model_host_name] = runner
+    orchestration.model_manager.request = runner.request
     orchestration.state = OrchestrationState.MODEL_READY
     orchestration.components["model"]["active"] = True
     result = {}
@@ -2286,11 +2162,11 @@ def test_orchestration_offline_inference_releases_single_flight_after_failure(
         def __init__(self):
             self.calls = 0
 
-        def run(self, _args, **_kwargs):
+        def request(self, *_args, **_kwargs):
             self.calls += 1
             if self.calls == 1:
-                return RemoteResult(1, "", "temporary failure")
-            return RemoteResult(0, json.dumps({"action": {"values": [[1.0, 2.0]]}}))
+                raise RuntimeError("temporary failure")
+            return {"action": {"values": [[1.0, 2.0]]}}
 
     orchestration = DeploymentOrchestration(
         parse_recipe(raw_recipe()),
@@ -2298,7 +2174,7 @@ def test_orchestration_offline_inference_releases_single_flight_after_failure(
         runner_factory=lambda _name, _host: FakeRunner(),
     )
     runner = SequenceInferenceRunner()
-    orchestration._runners[orchestration.model_host_name] = runner
+    orchestration.model_manager.request = runner.request
     orchestration.state = OrchestrationState.MODEL_READY
     orchestration.components["model"]["active"] = True
 
@@ -2325,8 +2201,8 @@ def test_model_only_precheck_does_not_connect_to_robot(tmp_path: Path) -> None:
                     "systemctl": "/usr/bin/systemctl",
                     "systemd_run": "/usr/bin/systemd-run",
                     "ssh": "/usr/bin/ssh",
-                    "ssh_keygen": "/usr/bin/ssh-keygen",
-                    "ssh_keyscan": "/usr/bin/ssh-keyscan",
+                    "user": parse_recipe(raw_recipe()).hosts["model"].user,
+                    "system": "Linux", "bash": "/bin/bash",
                 }))
             return RemoteResult(0, f"/home/{self.name}\n")
 
@@ -2340,8 +2216,7 @@ def test_model_only_precheck_does_not_connect_to_robot(tmp_path: Path) -> None:
     orchestration._precheck_model_only()
 
     assert runners[orchestration.robot_host_name].calls == []
-    assert len(runners[orchestration.model_host_name].calls) == 2
-    assert orchestration._model_home == f"/home/{orchestration.model_host_name}"
+    assert len(runners[orchestration.model_host_name].calls) == 1
     assert orchestration._robot_home is None
 
 
@@ -2401,44 +2276,6 @@ def test_api_project_config_source_excludes_saved_configs(tmp_path: Path, monkey
     assert get_config("robot", "robot-a", "project")["config"]["name"] == robot.name
 
 
-def test_api_checks_local_robot_on_embodit_host(tmp_path: Path, monkeypatch) -> None:
-    import settings
-
-    if os.name == "nt":
-        import getpass
-        local_user = getpass.getuser()
-    else:
-        import pwd
-        local_user = pwd.getpwuid(os.geteuid()).pw_name
-
-    monkeypatch.setattr(settings, "CACHE_DIR", tmp_path / "cache")
-    app = build_app("token", tmp_path, tmp_path)
-    check_connection = _endpoint(app, "/api/deploy/robot-connection")
-    robot, _model = split_recipe(
-        raw_recipe(), robot_config_id="local-robot", model_config_id="vla-a"
-    )
-    raw = robot.model_dump(mode="json")
-    raw["host"] = {
-        "connection": "local",
-        "address": "127.0.0.1",
-        "user": local_user,
-        "service_manager": "user",
-    }
-
-    if os.name == "nt":
-        from fastapi import HTTPException
-        with pytest.raises(HTTPException) as error:
-            check_connection(DeploymentConfigRequest(config=raw))
-        assert "Linux/systemd" in error.value.detail
-        return
-    result = check_connection(DeploymentConfigRequest(config=raw))
-
-    assert result["connected"] is True
-    assert result["configId"] == "local-robot"
-    assert result["connection"] == "local"
-    assert result["hostname"]
-
-
 def test_api_exposes_orchestration_control_routes(tmp_path: Path) -> None:
     app = build_app("token", tmp_path, tmp_path)
     paths = {getattr(route, "path", "") for route in app.routes}
@@ -2471,8 +2308,9 @@ def test_api_exposes_orchestration_control_routes(tmp_path: Path) -> None:
 
     capabilities = _endpoint(app, "/api/deploy/capabilities", method="GET")()
     catalog = _endpoint(app, "/api/deploy/model-catalog", method="GET")()
-    assert capabilities["features"]["localModelHost"] is (os.name != "nt")
-    assert capabilities["features"]["localRobotHost"] is (os.name != "nt")
+    assert capabilities["features"]["localModelHost"] is True
+    assert capabilities["features"]["localRobotHost"] is False
+    assert capabilities["features"]["windowsBridge"] is True
     assert capabilities["features"]["offlineSingleFrameEvaluation"] is True
     assert capabilities["features"]["hardwareDatasetReplay"] is True
     assert capabilities["features"]["observationOnlyRobotConnection"] is True

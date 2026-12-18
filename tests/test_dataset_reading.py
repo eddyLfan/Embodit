@@ -21,9 +21,8 @@ from datasets.detect import detect_format
 from datasets.frames import ImageDirFrameSource
 from datasets.lerobot_v21 import LeRobotV21Adapter, LeRobotV21Writer
 from datasets.lerobot_v3 import LeRobotV3Adapter, LeRobotV3Writer
-from datasets.lerobot_v3_lib import format_data_path
 from datasets.mcap_adapter import McapAdapter, McapWriter
-from datasets.path_safety import staged_dataset_file, validate_camera_key
+from datasets.path_safety import staged_dataset_file
 from labels.store import load_labels, upsert_label
 
 
@@ -212,40 +211,6 @@ def test_failed_render_and_concurrent_export_leave_no_partial_files(tmp_path):
     assert not staging.exists()
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Win32 path handling")
-def test_windows_dataset_paths_and_reserved_names(tmp_path):
-    (tmp_path / "采集 01.HDF5").touch()
-    assert detect_format(tmp_path) == "hdf5"
-    for key in ("CON", "nul.txt", "COM1", "cam:stream", "camera.", "camera "):
-        with pytest.raises(ValueError, match="相机"):
-            validate_camera_key(key)
-    for template in ("/file.parquet", "D:relative.parquet", "data/NUL.parquet", "data/file:stream"):
-        with pytest.raises(ValueError, match="data_path"):
-            format_data_path(template, 0, 0)
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Win32 sharing violations")
-def test_windows_v3_writer_retries_a_busy_directory(tmp_path, monkeypatch):
-    target = tmp_path / "subset"
-    replace = os.replace
-    attempts = []
-
-    def fail_once(src, dst):
-        if Path(dst) == target:
-            attempts.append(src)
-            if len(attempts) == 1:
-                error = PermissionError("transient sharing violation")
-                error.winerror = 5
-                raise error
-        return replace(src, dst)
-
-    monkeypatch.setattr(os, "replace", fail_once)
-    episode = {"episode_index": 2, "length": 1, "action": [[2.0]]}
-    LeRobotV3Writer().write_from_episodes(target, [episode], {"fps": 10})
-    assert len(attempts) == 2
-    assert LeRobotV3Adapter(target).get_timeseries(0)["action"].tolist() == [[2.0]]
-
-
 def test_video_unicode_paths_and_early_reader_close(tmp_path, monkeypatch):
     pytest.importorskip("av")
     pytest.importorskip("imageio_ffmpeg")
@@ -262,8 +227,6 @@ def test_video_unicode_paths_and_early_reader_close(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", record)
     assert media.encode_frames_to_mp4(frames, video, fps=10) == 3
     assert len(calls) == 1
-    if os.name == "nt":
-        assert calls[0]["creationflags"] & subprocess.CREATE_NO_WINDOW
     assert media.probe_mp4_meta(video)["size"] == (24, 16)
     with closing(media.decode_mp4_frames(video)) as reader:
         assert next(reader).shape == frames[0].shape

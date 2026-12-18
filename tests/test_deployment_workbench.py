@@ -13,26 +13,8 @@ def session(tmp_path, raw=None):
                                    runner_factory=lambda *_: FakeRunner())
 
 
-@pytest.mark.parametrize("local", [True, False])
-def test_same_host_skips_credentials_and_forward(tmp_path, local):
-    raw = raw_recipe()
-    for name in ("robot", "model"):
-        raw["hosts"][name] = {"connection": "local" if local else "ssh", "address": "127.0.0.1" if local else "worker", "user": "test", "service_manager": "user"}
-    if not local:
-        for name in ("robot", "model"):
-            raw["hosts"][name]["auth"] = {"type": "key", "identity_file": "/tmp/test-key"}
-    s = session(tmp_path, raw)
-    assert s._uses_direct_model_connection()
-    assert s._robot_model_endpoint().endswith(":" + str(s.recipe.tunnel.remote_port))
-    s._ensure_tunnel_credentials()
-    s._start_tunnel()
-    assert s.components["tunnel"]["transport"] == "direct"
-    assert not s.components["tunnel"]["active"]
-
-
 def test_remote_hosts_keep_tunnel_endpoint(tmp_path):
     s = session(tmp_path, raw_recipe())
-    assert not s._uses_direct_model_connection()
     assert s._robot_model_endpoint().endswith(":" + str(s.recipe.tunnel.local_port))
 
 
@@ -86,10 +68,10 @@ def test_preview_cannot_block_component_supervision(tmp_path):
     assert not thread.is_alive()
 
 
-def test_concise_configs_compose_without_ros_or_ssh():
+def test_concise_configs_compose_without_ros():
     from deploy.recipe import compose_recipe, parse_model_config, parse_robot_config
     model = {"kind": "model", "config_id": "policy", "entrypoint": "policy:Policy", "checkpoint": "/weights", "action_horizon": 25, "prompt": "move"}
-    robot = {"kind": "robot", "config_id": "robot", "adapter": {"entrypoint": "robot:Adapter"},
+    robot = {"kind": "robot", "config_id": "robot", "host": raw_recipe()["hosts"]["robot"], "adapter": {"entrypoint": "robot:Adapter"},
              "action": {"width": 2, "baseline_observation": "state", "minimum": [-1, -1], "maximum": [1, 1], "max_step": [.1, .1]},
              "control": {"action_steps": 50}}
     combined = compose_recipe(robot, model)
@@ -113,23 +95,6 @@ def test_minimal_templates_are_loadable_and_compose():
     assert recipe.robot.client.config["action"]["horizon"] == 25
     assert recipe.robot.client.config["control"]["action_steps"] == 10
     assert recipe.robot.ros.version == 0
-
-
-def test_direct_preflight_does_not_require_ssh_tools(tmp_path):
-    import getpass
-    from types import SimpleNamespace
-    from deploy.transport import RemoteResult
-    raw = raw_recipe()
-    for name in ("robot", "model"):
-        raw["hosts"][name] = {"connection":"local", "address":"127.0.0.1", "user":getpass.getuser(), "service_manager":"user"}
-    s = session(tmp_path, raw)
-    info = json.dumps({"hostname":"local", "user":getpass.getuser(), "python":"3", "systemctl":"systemctl", "systemd_run":"systemd-run"})
-    for name in s._runners:
-        s._runners[name] = SimpleNamespace(run=lambda *args, **kwargs: RemoteResult(0, info))
-    result = s.read_only_preflight()
-    connections = [item for item in result["checks"] if item["code"].endswith("connectivity")]
-    assert len(connections) == 2
-    assert all(item["status"] == "pass" for item in connections)
 
 
 def test_imported_poses_refresh_without_recreating_session(tmp_path, monkeypatch):

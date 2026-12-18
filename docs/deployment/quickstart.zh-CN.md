@@ -1,55 +1,47 @@
-# 真机部署工作台
+# Linux 服务器、Windows 转发与本体
 
-Embodit 管理模型、本体和测试会话。模型与本体只实现 Python 接口；部署逻辑不依赖模型家族、关节数或厂商 SDK。数据工作台不受影响。
+[English](quickstart.md) · **中文** · [配置参考](README.zh-CN.md)
 
-## Windows 管理两台 Linux 主机
-
-1. 将 [robot.json](../../config/deployment/ssh/robot.json) 和 [model.json](../../config/deployment/ssh/model.json) 复制到 `config/local/`。已有同名文件时另取文件名，保持 `config_id` 唯一。
-2. 两端使用 `connection=ssh` 和 `auth.type=key`。填写 Windows 可直达的 `host.address`、`port` 和 `user`。地址用可解析的主机名或 IP，不能用 SSH 别名。`auth.identity_file` 和可选的 `adapter.source_file` 用 Windows 绝对路径。远端 SDK、模型源码、解释器和权重使用 Linux 路径。
-3. 本体需要 systemd。填写适配器、观测映射和真实的动作维数、顺序、限位与步长。**切勿直接使用示例限位**。
-4. 模型模板采用 `host.service_manager=ssh`。模型机需要 Linux、Bash、`python3` 和模型运行环境，无需 systemd。退出工作台服务会关闭前台 SSH 会话并停止模型，断网时回收可能延迟。
-
-### 在模型配置中选择推理路径
-
-| 模型 `host.tunnel_via` | 适用情况 | 启动行为 |
+| 位置 | 职责 | 默认回环端口 |
 |---|---|---|
-| `robot`（默认） | 本体能通过 SSH 访问模型机。若本体访问同一模型机时使用不同的地址或端口，可另填 `host.tunnel_address` 或 `host.tunnel_port`。 | 本体生成隧道密钥，工作台将受限公钥写入模型账户的 `authorized_keys`。 |
-| `workbench` | 只有 Windows 能访问两端。两端使用不同的 SSH 地址或端口并以密钥认证，省略 `tunnel_address` 和 `tunnel_port`。 | 推理流量经过 Windows，工作台须保持在线。模型机上不会安装本体隧道公钥。 |
+| Linux 服务器 | Embodit、数据、模型环境和权重 | Web `8765`，模型 `8000`，接收本体 SSH 转发 `2222` |
+| Windows | 浏览器和 OpenSSH 客户端，能登录 Linux 并访问本体 SSH | 浏览器 `8765` |
+| 本体 Linux | SSH 服务、Python 3、systemd、ROS 和 SDK | 推理入口 `8001` |
 
-选择工作台转发时，在 **model.json** 的 `host` 内增加 `"tunnel_via": "workbench"`。本体的 `tunnel.local_bind` 和模型的 `endpoint.bind` 均保持默认值 `127.0.0.1`。
+## 1. 在服务器准备配置
 
-打开「真机部署 → 连接与任务」，选择两份配置并点「连接预检」。预检检查 SSH 登录、所选服务管理方式和模型路径。默认路径还会检查本体到模型 SSH 端口的 TCP 连通性。预检不启动服务、不安装隧道密钥，也不验证 SSH 转发权限。连接本体时可能上电或移动至初始位姿，请先确认现场条件。
-
-## Linux 本机最小配置
-
-复制 `config/deployment/model.minimal.json` 和 `robot.minimal.json` 到 `config/local/`，填写实际路径、适配器入口和本体动作约束。文件名可自定，`config_id` 必须唯一。模型配置约 10 行，本体配置只需适配器、动作约束和控制频率。省略版本、空对象、重复启动命令、健康检查和本机 SSH 信息。
-
-模型：`entrypoint`、`checkpoint`、`python_executable`、`source_path`、`action_horizon`；可选 `prompt`、`load_kwargs`、`environment`。本体：`adapter`、`action`，可选 `control`、`telemetry`、`observation_map`。动作单位、顺序、逐维限位和跳变阈值由本体定义，不能根据模型输出自动猜测。示例的数值只演示格式。
-
-未写 `host` 表示 Embodit 本机、当前用户。远程模型或本体添加：
-
-```json
-"host": {
-  "address": "worker.example",
-  "user": "robot",
-  "auth": {"type": "key", "identity_file": "/home/user/.ssh/id_ed25519"},
-  "service_manager": "user"
-}
-```
-
-模型与本体客户端同机时，推理使用本地 HTTP。分机时默认由本体通过 SSH 隧道访问模型，无需向公网开放推理端口。SDK 本体的精简配置无需 ROS，已有 ROS 完整配置继续兼容。详见[部署指南](README.zh-CN.md)。
-
-配置校验与组合（不启动服务）：
+Windows 通过 `ssh workspace` 登录服务器。服务器使用自己的凭据，通过 Windows 提供的 TCP 通道登录本体。Windows 的私钥留在 Windows。为服务器准备单独的本体密钥，授权其公钥到本体账号，或使用下方的密码环境变量。服务器无需 systemd，本体无需登录服务器。
 
 ```bash
-PYTHONPATH=backend .venv/bin/python -m deploy.cli compose config/local/robot.json config/local/model.json --output /tmp/embodit-recipe.json
+mkdir -p -m 700 config/local
+cp -n config/deployment/{robot.minimal,model.minimal,probe.model}.json config/local/
 ```
 
-## 测试流程
+- 本体配置填写 `host.user`，默认密钥路径为 Linux 上的 `~/.ssh/embodit_robot`，私钥权限设为 `600`。密码认证可将 `host.auth` 改为 `{"type":"password_env","environment_variable":"ROBOT_PASSWORD"}`，在启动前给服务器进程设置变量。
+- `host.address` 固定为 `127.0.0.1`，`host.port` 默认为 `2222`。本体真实 IP 仅用于下一步生成转发命令。选择匹配本体权限的 `host.service_manager`，默认 `user`，也支持 `system`。
+- 模型配置省略 `host`。解释器、模型源码和权重均填写服务器路径。适配器的 `source_path` 指向本体目录，`source_file` 是由服务器上传的单个文件。使用 S1 时见 [Astribot 模板](../../config/deployment/assets/astribot-s1/README.md)。
+- 从旧版迁移时删除模型 SSH 配置、`tunnel_via` 和模型、隧道的 `restart`。保留各自的动作、观测及训练参数。为每份配置设置唯一的 `config_id`，重新组合旧 Recipe。
 
-选择本体和模型 → 连接本体、加载模型 → 检查任务指令 → Dry Run → Live。停止执行后模型可继续驻留，避免每轮重新加载权重。模型切换自动更新任务指令和预测长度；旧任务状态不能覆盖新指令。Live 仍需要当前任务的有效 Dry Run 结果。
+## 2. 在 Linux 启动并生成命令
 
-只读 Dry Run 不下发动作。Live 的非法动作保持处理和关节安全检查仍然有效；成功的新动作会清除当前拒绝状态。夹爪饱和等模型输出处理属于模型适配器，核心不硬编码夹爪索引或范围。
+```bash
+bash embodit.sh start /path/to/datasets
+bash embodit.sh forward-command workspace --robot 192.0.2.20
+```
+
+请替换数据目录、Windows 的 SSH 别名和本体 IP。复制输出的整行 `ssh` 到 Windows PowerShell 并保持窗口开启。出现 `EMBODIT_RELAY_READY` 后，打开命令下方的私密链接。SSH 命令不含访问令牌，链接可操作部署，请勿分享。
+
+- `-L` 将 Windows 浏览器端口转发到 Linux Web 服务。只看数据时可省略 `--robot IP`。
+- `-R` 将 Linux 的 `127.0.0.1:2222` 经 Windows 转到本体 SSH。启动推理时，Embodit 通过该连接建立本体 `127.0.0.1:8001` 到服务器 `127.0.0.1:8000` 的反向转发。
+- Windows 端口冲突时用 `forward-command workspace 9876 --robot 192.0.2.20`。本体 SSH 非标准端口用 `--robot-port`。Linux 转发端口用 `--bridge-port`，须同步修改本体配置 `host.port`。Web 服务端口用 `EMBODY_PORT` 在启动前设置。
+- 两端 sshd 需允许对应的 TCP 转发并保持 `GatewayPorts no`。如出现主机密钥变更，先核实本体身份。多台本体请分配不同的 `host.port`。
+
+## 3. 先测链路，再接真机
+
+1. 在部署配置页选择本体和 `workspace-probe`，运行连接预检，然后点击“测试推理链路”。预检只检查环境。链路测试临时启动 CPU 服务，让本体发送 10 组合成请求，验证响应和往返耗时。它不会启动 ROS 或控制客户端，输出动作为空。
+2. 切换到真实模型，填写并核实 SDK 路径、观测映射、动作顺序、单位、频率和限位。可单独启动模型，用录制帧做离线评测。
+3. **启动本体前确保现场人员就位并备好硬件急停。** 配置的上电、回初始位可能在 Dry Run 前执行。确认 Dry Run 通过后再决定是否进入 Live。
+4. 先在页面停止部署并确认本体状态，再在 PowerShell 按 Ctrl+C。关闭浏览器不会停止服务。断网可能导致远端清理失败，需在本体侧核实控制进程。最后在 Linux 运行 `bash embodit.sh stop`。
 
 ## 调度与延迟
 

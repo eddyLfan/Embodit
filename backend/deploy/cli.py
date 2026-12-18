@@ -64,7 +64,6 @@ def main() -> None:
     run = subparsers.add_parser("run", help="启动并监控部署")
     run.add_argument("recipe")
     run.add_argument("--mode", choices=("dry_run", "live"), default=None)
-    run.add_argument("--no-follow", action="store_true", help="部署就绪后退出，受管 systemd 服务继续运行")
     stop = subparsers.add_parser("stop", help="按 Recipe 逆序停止受管服务")
     stop.add_argument("recipe")
     stop.add_argument("--emergency", action="store_true")
@@ -111,11 +110,11 @@ def main() -> None:
         )
         if args.command == "stop":
             item.state = OrchestrationState.RUNNING
-            for component in ("model", "tunnel", "ros", "client"):
+            for component in ("ros", "client"):
                 item.components[component] = {
                     "active": True,
                     "unit": None,
-                    "host": item.model_host_name if component == "model" else item.robot_host_name,
+                    "host": item.robot_host_name,
                 }
             item.components["power"] = {"active": True, "unit": None, "host": item.robot_host_name}
             print_json(item.stop(emergency=args.emergency))
@@ -147,8 +146,6 @@ def main() -> None:
                 print_json(snapshot)
                 last_signature = None
                 continue
-            if snapshot["state"] in {"dry_run", "running"} and args.no_follow:
-                return
             if snapshot["state"] == "stopped" or stopping:
                 return
             time.sleep(0.5)

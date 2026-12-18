@@ -8,6 +8,7 @@ cancellation and cleanup.
 
 from __future__ import annotations
 
+import fcntl
 import heapq
 import json
 import os
@@ -26,17 +27,6 @@ from threading import Lock, Thread
 from typing import Any
 
 from compat import exclusive_file_lock, open_lock_file, replace_file
-
-if os.name == "nt":
-    import _winapi
-    import ctypes
-    from ctypes import wintypes
-
-    _get_process_times = ctypes.WinDLL("kernel32").GetProcessTimes
-    _get_process_times.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4)]
-    _get_process_times.restype = wintypes.BOOL
-else:
-    import fcntl
 
 _JOB_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 
@@ -63,7 +53,7 @@ def _jobs_lock(jobs_dir: Path, *, exclusive: bool):
     """Serialize job-file access across worker processes and request threads."""
     root = ensure_jobs_dir(jobs_dir)
     with open_lock_file(root / ".jobs.lock") as handle:
-        if exclusive or os.name == "nt":
+        if exclusive:
             with exclusive_file_lock(handle):
                 yield root
         else:
@@ -189,10 +179,6 @@ def launch_worker(jobs_dir: Path, job_id: str, *, family: str) -> dict[str, Any]
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(backend), env.get("PYTHONPATH"))))
     env["PYTHONIOENCODING"] = "utf-8"
-    if os.name == "nt":
-        detach = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
-    else:
-        detach = {"start_new_session": True}
     try:
         with (root / f"{job_id}.log").open("a", encoding="utf-8") as log:
             log.write(f"\n==== launch {now_iso()} ====\n")
@@ -205,7 +191,7 @@ def launch_worker(jobs_dir: Path, job_id: str, *, family: str) -> dict[str, Any]
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 close_fds=True,
-                **detach,
+                start_new_session=True,
             )
     except Exception as error:
         update_job_if_status(
@@ -227,8 +213,6 @@ def launch_worker(jobs_dir: Path, job_id: str, *, family: str) -> dict[str, Any]
         if not current.get("launching") or current.get("status") not in {"queued", "paused"}:
             return current
         current.update(pid=process.pid, launching=False)
-        if os.name == "nt":
-            current["workerStartTicks"] = windows_process_start(process.pid)
         if current["status"] == "queued":
             current["message"] = f"{name} 已启动"
         _, stored = _write_job_unlocked(root, current)
@@ -245,9 +229,7 @@ def start_worker(
         if job is None:
             return None
         if job.get("pid") not in (None, pid):
-            # Windows venv launchers can forward execution to a child Python.
-            if os.name != "nt" or job["pid"] != os.getppid() or not worker_alive(job):
-                return None
+            return None
         # Pause and resume can both happen after Popen but before registration.
         resumed = job.get("status") == "running" and job.get("pid") is not None
         if job.get("status") == "queued" or resumed:
@@ -255,8 +237,6 @@ def start_worker(
         elif not allow_paused or job.get("status") != "paused":
             return None
         job.update(pid=pid, launching=False)
-        if os.name == "nt":
-            job["workerStartTicks"] = windows_process_start(pid)
         _, stored = _write_job_unlocked(root, job)
         return stored
 
@@ -282,12 +262,7 @@ class JobControl:
                 return None
             version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
             if version != self._version:
-                # On Windows a normal open handle blocks os.replace. Take the
-                # same short lock as the writer only when the status changed.
-                if os.name == "nt":
-                    job = read_job(self.path.parent, self.path.stem)
-                else:
-                    job = _read_job_file(self.path)
+                job = _read_job_file(self.path)
                 self._status = (job or {}).get("status")
                 self._version = version
             return self._status
@@ -350,36 +325,12 @@ def _pid_matches_job(pid: int, job_id: str) -> bool | None:
     return any(argument == expected for argument in raw.split(b"\0") if argument)
 
 
-def windows_process_start(pid: int) -> str | None:
-    """Return the live process's FILETIME identity without signalling that PID."""
-    if os.name != "nt" or not 1 < pid <= 0xFFFFFFFF:
-        return None
-    query_limited_information = 0x1000
-    try:
-        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE | query_limited_information, False, pid)
-        try:
-            created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
-            if not _get_process_times(handle, created, exited, kernel, user):
-                return None
-            if _winapi.WaitForSingleObject(handle, 0) != _winapi.WAIT_TIMEOUT:
-                return None
-            return str((created.dwHighDateTime << 32) | created.dwLowDateTime)
-        finally:
-            _winapi.CloseHandle(handle)
-    except OSError:
-        return None
-
-
 def worker_alive(job: dict[str, Any]) -> bool:
     """True when the recorded PID is alive AND still runs this job's worker."""
     try:
         pid = int(job.get("pid") or 0)
         if pid <= 1:
             return False
-        if os.name == "nt":
-            # os.kill(pid, 0) on Windows would terminate the target process.
-            identity = windows_process_start(pid)
-            return identity is not None and identity == job.get("workerStartTicks")
         os.kill(pid, 0)
     except (TypeError, ValueError, OverflowError, OSError):
         return False
@@ -447,7 +398,6 @@ def resume_paused_job(jobs_dir: Path, job_id: str) -> dict[str, Any]:
             job.update(status="running", message="扫描继续")
         else:
             job.update(status="queued", message="正在重启 QC worker", pid=None)
-            job.pop("workerStartTicks", None)
             if refresh_job_liveness(job)["status"] == "failed":
                 job["launching"] = False
         _, stored = _write_job_unlocked(root, job)
@@ -466,12 +416,9 @@ def cancel_job(jobs_dir: Path, job_id: str, *, qc: bool = False) -> dict[str, An
         cancelled = {**job, "status": "cancelled", "launching": False, "message": "任务已取消"}
         if qc:
             cancelled.update(message="扫描已取消", pid=None)
-            cancelled.pop("workerStartTicks", None)
         _, stored = _write_job_unlocked(root, cancelled)
         pid = job.get("pid")
-        # Windows workers observe the durable state directly. Terminating by
-        # PID would bypass cleanup and can accidentally target a reused PID.
-        if os.name != "nt" and pid and worker_alive(job):
+        if pid and worker_alive(job):
             try:
                 # Workers start with start_new_session=True, so pid == pgid and
                 # the whole group (worker + ffmpeg children) gets the signal.

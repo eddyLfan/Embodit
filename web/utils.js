@@ -62,19 +62,13 @@
 
   // Paths refer to the machine running the service, which may use a
   // different OS than the browser. Preserve drive and UNC share roots.
-  function serverPaths(style) {
-    const windows = style === 'windows';
-    const separator = windows ? '\\' : '/';
-    const native = path => windows ? String(path || '').replaceAll('/', '\\') : String(path || '');
-    const root = path => windows
-      ? native(path).match(/^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+\\?)/i)?.[0] || ''
-      : (path.startsWith('/') ? '/' : '');
+  function serverPaths() {
+    const separator = '/';
+    const root = path => path.startsWith('/') ? '/' : '';
 
     function clean(path) {
-      const value = native(path);
-      const base = root(value);
-      const end = windows ? /\\+$/ : /\/+$/;
-      return base + value.slice(base.length).replace(end, '');
+      const value = String(path || '');
+      return value.replace(/\/+$/, '') || root(value);
     }
 
     function dirname(path) {
@@ -89,13 +83,8 @@
       return dir && !dir.endsWith(separator) ? dir + separator + name : dir + name;
     }
 
-    function key(path) {
-      const value = clean(path);
-      return windows ? value.toLowerCase() : value;
-    }
-
     return {
-      clean, dirname, join, key, separator,
+      clean, dirname, join, key: clean, separator,
       absolute: path => Boolean(root(path)),
       basename: path => clean(path).split(separator).pop(),
     };

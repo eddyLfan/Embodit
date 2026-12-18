@@ -25,10 +25,10 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 if __package__:
-    from .path_safety import invalid_windows_component, resolve_inside, staging_directory, validate_camera_key
+    from .path_safety import resolve_inside, staging_directory, validate_camera_key
 else:  # Support direct ``python lerobot_v3_lib.py ...`` execution.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from path_safety import invalid_windows_component, resolve_inside, staging_directory, validate_camera_key
+    from path_safety import resolve_inside, staging_directory, validate_camera_key
 
 from compat import replace_file
 
@@ -44,7 +44,7 @@ def _validate_relative_path(value: str, *, what: str) -> str:
         not value
         or path.anchor
         or "\\" in value
-        or any(part in {".", ".."} or invalid_windows_component(part) for part in path.parts)
+        or any(part in {".", ".."} for part in path.parts)
         or any(ord(char) < 32 for char in value)
     ):
         raise ValueError(f"{what} 必须是安全的相对路径：{value!r}")

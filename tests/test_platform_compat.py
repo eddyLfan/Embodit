@@ -1,6 +1,5 @@
 """Regression checks for the shared OS boundary."""
 
-import os
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -43,13 +42,10 @@ def test_service_cli_keeps_explicit_listener(monkeypatch, tmp_path: Path):
     serve.assert_called_once_with("test-only", tmp_path, "localhost", 8765)
 
 
-@pytest.mark.parametrize("sandbox", [False, True])
-def test_workbench_describes_server_paths_and_hides_drives_in_sandbox(monkeypatch, tmp_path: Path, sandbox):
+def test_workbench_uses_linux_paths(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(app.settings, "CACHE_DIR", tmp_path / "cache")
     monkeypatch.setattr(app.settings, "OUTPUT_DIR", tmp_path / "out")
-    monkeypatch.setattr(app.settings, "SANDBOX_PATHS", sandbox)
-    monkeypatch.setattr(app, "local_drives", lambda: ["D:\\"])
     web = app.build_app("test-only", tmp_path, tmp_path)
     health = next(route.endpoint for route in web.routes if route.path == "/api/health")()
-    assert health["pathStyle"] == ("windows" if os.name == "nt" else "posix")
-    assert health["drives"] == ([] if sandbox else ["D:\\"])
+    assert health["pathStyle"] == "posix"
+    assert "drives" not in health

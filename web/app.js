@@ -10,7 +10,7 @@
     history.replaceState(null, '', `${location.pathname}${query ? `?${query}` : ''}`);
   }
   const state = {
-    browseRoot: '', currentFolder: '', paths: window.EmbodyUtils.serverPaths('posix'),
+    browseRoot: '', currentFolder: '', paths: window.EmbodyUtils.serverPaths(),
     dataset: null, episodeByIndex: new Map(), states: {}, quarantineReasons: {}, quarantineReasonOptions: [], review: null, currentEpisode: null, lastEdit: null,
     playing: false, animationFrame: null, playbackId: 0, playbackStart: 0, progressPath: '',
     timelineDragging: false, resumeAfterSeek: false, seekSequence: 0,
@@ -192,8 +192,6 @@
       renderQuarantineReasonOptions();
       if (health.review?.configError) showToast(t('reviewConfigError', { msg: health.review.configError }), true);
       state.browseRoot = health.browseRoot;
-      state.paths = window.EmbodyUtils.serverPaths(health.pathStyle);
-      browser.setDrives(health.drives || []);
       $('#pathInput').value = health.browseRoot;
       await browser.browse(health.browseRoot);
     } catch (error) {
@@ -578,9 +576,11 @@
   function showDeploymentTargets() {
     const target = (kind) => {
       const select = $(kind === 'robot' ? '#deploymentRobotSelect' : '#deploymentModelSelect');
-      const host = state.deploymentConfigCache[kind].get(select.value)?.host;
-      if (!host) return '';
-      return host.connection === 'local' ? t('deployLocalHost') : `SSH · ${host.address}:${host.port || 22}`;
+      const config = state.deploymentConfigCache[kind].get(select.value);
+      if (!config) return '';
+      return kind === 'model'
+        ? `Linux · 127.0.0.1:${config.endpoint.port}`
+        : `Windows → ${config.host.user}@127.0.0.1:${config.host.port}`;
     };
     $('#deploymentRobotDetail').textContent = state.deploymentConfigsReady ? target('robot') : t('deployLocalConfigHint');
     $('#deploymentModelDetail').textContent = state.deploymentConfigsReady ? target('model') : '';
@@ -1632,7 +1632,7 @@
         ? t('deployProbe')
         : t(modelChanged ? 'deploySwitchModel' : (progressKey || 'deployStartModel'));
     }
-    $('#checkDeploymentRobot').disabled = stale || !configsReady || !hasRobotConfig || changing || robotLinked
+    $('#checkDeploymentRobot').disabled = probe || stale || !configsReady || !hasRobotConfig || changing || robotLinked
       || Boolean(state.deploymentSessionId && snapshot?.state !== 'model_ready');
     $('#disconnectDeploymentRobot').disabled = changing || !robotLinked;
     $('#closeDeploymentModel').disabled = changing || !modelActive;
@@ -1663,10 +1663,8 @@
     'host.robot.connectivity': 'deployDoctorRobot',
     'host.model.connectivity': 'deployDoctorModel',
     'host.robot.systemd': 'deployDoctorRobotSystemd',
-    'host.model.systemd': 'deployDoctorModelSystemd',
-    'host.model.ssh': 'deployDoctorModelSsh',
-    'tunnel.workbench': 'deployDoctorWorkbench',
-    'tunnel.reachability': 'deployDoctorRoute',
+    'host.model.process': 'deployDoctorModelProcess',
+    'tunnel.windows': 'deployDoctorWindows',
     'model.environment': 'deployDoctorEnvironment',
   };
   const hostCheck = latestRequest();
@@ -1736,7 +1734,7 @@
   }
 
   async function checkDeploymentRobotConnection({ silent = false } = {}) {
-    if (state.pollFailures || !state.deploymentConfigsReady) return false;
+    if (selectedModelIsProbe() || state.pollFailures || !state.deploymentConfigsReady) return false;
     const button = $('#checkDeploymentRobot');
     if (button) button.disabled = true;
     setDeploymentComponentStatus('#deploymentRobotStatus', 'pending', t('deployConnecting'));
@@ -2236,7 +2234,6 @@
       model_switch_start: t('deployStartingService'),
       model_switch_health: t('deployWaitingModelHealth'),
       robot_precheck: t('deployCheckingRobot'),
-      tunnel_credentials: t('deployPreparingTunnelCredentials'),
       tunnel: t('deployStartingTunnel'),
       tunnel_health: t('deployWaitingTunnel'),
       ros: t('deployStartingRos'),
@@ -2277,7 +2274,7 @@
     const robotPrecheck = latestDeploymentStep(snapshot, 'robot_precheck');
     const robotLinked = Boolean(snapshot.components?.tunnel?.active || snapshot.components?.ros?.active || snapshot.components?.client?.active);
     const progress = deploymentStepProgress(snapshot);
-    const robotStartingSteps = new Set(['robot_precheck', 'observation_client_stop', 'tunnel_credentials', 'tunnel', 'tunnel_health', 'ros', 'ros_readiness', 'client', 'client_health', 'evaluation_hold', 'evaluation_client_stop', 'evaluation_recording_finalize', 'evaluation_dry_run_start', 'evaluation_dry_run_health']);
+    const robotStartingSteps = new Set(['robot_precheck', 'observation_client_stop', 'tunnel', 'tunnel_health', 'ros', 'ros_readiness', 'client', 'client_health', 'evaluation_hold', 'evaluation_client_stop', 'evaluation_recording_finalize', 'evaluation_dry_run_start', 'evaluation_dry_run_health']);
     ['hardware_replay_prepare', 'hardware_replay_client_stop', 'hardware_replay_client_start',
       'hardware_replay_stop', 'hardware_replay_restore'].forEach((step) => robotStartingSteps.add(step));
     const robotDisconnecting = snapshot.currentStep === 'robot_disconnect';
@@ -2430,12 +2427,12 @@
     const stepLabels = zh ? {
       precheck: '环境检查', robot_precheck: '本体检查', model: '模型服务', model_health: '模型健康检查',
       ros: 'ROS 服务', ros_readiness: 'ROS 就绪检查', power_on: '本体上电', initial_pose: '初始位姿',
-      tunnel_credentials: '通信凭据', tunnel: '通信隧道', tunnel_health: '隧道检查',
+      tunnel: '通信隧道', tunnel_health: '隧道检查',
       observation_client_stop: '切换本体客户端', client: '本体客户端', client_health: '本体链路检查',
     } : {
       precheck: 'Environment check', robot_precheck: 'Robot check', model: 'Model service', model_health: 'Model health',
       ros: 'ROS service', ros_readiness: 'ROS readiness', power_on: 'Robot power', initial_pose: 'Initial pose',
-      tunnel_credentials: 'Credentials', tunnel: 'Tunnel', tunnel_health: 'Tunnel health',
+      tunnel: 'Tunnel', tunnel_health: 'Tunnel health',
       observation_client_stop: 'Switch robot client', client: 'Robot client', client_health: 'Robot link',
     };
     const visibleEvents = (snapshot?.events || [])

@@ -11,29 +11,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from compat import subprocess_options
 from private_paths import private_file
 
-from .recipe import RecipeHost
-
-
-_WINDOWS = os.name == "nt"
-_LOCAL_UNAVAILABLE = "Windows 本机无法运行 Linux/systemd 部署，请将目标主机配置为 SSH 连接的 Linux 主机"
+from .recipe import RecipeHost, RobotHost
 
 
 def validate_transport(host: RecipeHost) -> None:
-    """Reject unsupported Windows transports before touching a managed service."""
-    if not _WINDOWS:
-        return
     if host.connection == "local":
-        raise ValueError(_LOCAL_UNAVAILABLE)
-    if not host.auth or host.auth.type != "key":
-        raise ValueError("Windows 部署仅支持 SSH 密钥认证，请配置 auth.type=key 和本机 identity_file")
-    identity = Path(host.auth.identity_file or "").expanduser()
-    if not identity.is_absolute():
-        raise ValueError("Windows 上的 SSH identity_file 必须使用本机绝对路径")
-    if not identity.is_file():
-        raise ValueError(f"SSH identity_file 不存在：{identity}")
+        return
+    if host.address != "127.0.0.1" or host.auth is None:
+        raise ValueError("本体 SSH 必须通过 Windows 转发到 127.0.0.1")
+    if host.auth.type == "key":
+        identity = Path(host.auth.identity_file or "").expanduser()
+        if not identity.is_absolute() or not identity.is_file():
+            raise ValueError(f"请检查 Linux 上的本体 SSH 私钥路径：{identity}")
+    else:
+        host.auth.resolved_password()
 
 
 @dataclass(frozen=True)
@@ -64,8 +57,6 @@ class LocalCommandRunner:
         timeout: float = 30,
         input_data: bytes | None = None,
     ) -> RemoteResult:
-        if _WINDOWS:
-            raise ValueError(_LOCAL_UNAVAILABLE)
         try:
             completed = subprocess.run(
                 args,
@@ -88,7 +79,7 @@ class LocalCommandRunner:
 class RecipeSshRunner:
     """Execute argv-based commands without placing passwords in argv or logs."""
 
-    def __init__(self, host: RecipeHost, known_hosts: Path, askpass_root: Path):
+    def __init__(self, host: RobotHost, known_hosts: Path, askpass_root: Path):
         if host.connection != "ssh":
             raise ValueError("本地主机应使用 LocalCommandRunner")
         self.host = host
@@ -131,7 +122,7 @@ class RecipeSshRunner:
         host_key_check = "accept-new" if policy == "accept-new" else "yes"
         known_hosts = pins.as_posix().replace('"', '\\"')
         command = [
-            "ssh.exe" if _WINDOWS else "ssh",
+            "ssh", "-F", "none",
             "-p",
             str(self.host.port),
             "-o",
@@ -153,16 +144,16 @@ class RecipeSshRunner:
             # The session's lifetime must follow this SSH process, even if
             # the user's SSH config enables a persistent master connection.
             command.extend(["-S", "none"])
-        elif not _WINDOWS:
+        else:
             control_root = Path(tempfile.gettempdir()) / f"embodit-ssh-{os.getuid()}"
             control_root.mkdir(mode=0o700, exist_ok=True)
             control_root.chmod(0o700)
             digest = hashlib.sha256(
-                f"{self.target}:{self.host.port}:{self.known_hosts}".encode("utf-8")
+                f"{self.target}:{self.host.port}:{pins}:{policy}:{self.host.auth.identity_file}".encode("utf-8")
             ).hexdigest()[:24]
             command.extend([
                 "-o", "ControlMaster=auto",
-                "-o", "ControlPersist=300",
+                "-o", "ControlPersist=15",
                 "-o", f"ControlPath={control_root / digest}",
             ])
         environment = os.environ.copy()
@@ -171,8 +162,6 @@ class RecipeSshRunner:
             raise ValueError("SSH 主机缺少 auth")
         if auth.type == "key":
             identity = Path(auth.identity_file or "").expanduser().resolve()
-            if not identity.is_file():
-                raise ValueError(f"SSH identity_file 不存在：{identity}")
             command.extend(
                 [
                     "-o",
@@ -205,23 +194,6 @@ class RecipeSshRunner:
             )
         return command, environment
 
-    def open_session(self, args: list[str]) -> subprocess.Popen[bytes]:
-        """Start a dedicated foreground model session with binary input and merged logs."""
-        if self.host.service_manager != "ssh":
-            raise ValueError("前台模型会话要求 service_manager=ssh")
-        if not args or not args[0]:
-            raise ValueError("SSH 前台会话需要指定远程命令")
-        base, environment = self.base_command(multiplex=False)
-        return subprocess.Popen(
-            [*base, "-T", "--", self.target, shlex.join(args)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            env=environment,
-            start_new_session=self.host.auth.type != "key",
-            **subprocess_options(),
-        )
-
     def run(
         self,
         args: list[str],
@@ -245,7 +217,6 @@ class RecipeSshRunner:
                 timeout=timeout,
                 env=environment,
                 start_new_session=auth.type != "key",
-                **subprocess_options(),
             )
             return RemoteResult(
                 completed.returncode,

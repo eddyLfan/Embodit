@@ -6,20 +6,20 @@ Embodit 提供本地机器人数据浏览、复核、标注、自动质检、转
 
 ## 1. 启动与路径范围
 
-Windows 可双击 [embodit.cmd](../../embodit.cmd)，或在 PowerShell 运行 `.\embodit.cmd "D:\机器人数据"`。目录栏可切换盘符，导出和合并使用工作台所在电脑的绝对路径。Linux 和 WSL 使用以下命令。
+在 Linux 服务器上运行以下命令。将生成的 SSH 命令粘贴到 Windows PowerShell，保持窗口开启，再打开输出的私密链接。所有数据、导出和合并路径均为服务器路径。
 
 ```bash
 bash embodit.sh start /path/to/datasets
+bash embodit.sh forward-command workspace
 ```
 
-该路径是工作台初始目录。localhost 模式下它不是安全边界：通过认证的客户端仍可请求服务账号有权访问的其他绝对路径。非本地监听会自动启用 `EMBODIT_SANDBOX=1`，把客户端提交的数据路径限制在该根目录；内部状态与缓存目录仍单独保存。
+默认可以访问服务账号能读取的其他路径。启动前设置 `EMBODIT_SANDBOX=1` 可将数据路径限制到所选根目录。
 
 首次启动只同步 lockfile 中的**核心环境**，不会安装 CUDA、模型 Provider 专用环境、Checkpoint 或系统工具。
 
 | 变量 | 作用 |
 |---|---|
-| `EMBODY_HOST` / `EMBODY_PORT` | 监听地址与端口，默认 `127.0.0.1:8765` |
-| `EMBODY_PUBLIC_HOST` | 浏览器 URL 中显示的主机，不负责配置网络 |
+| `EMBODY_PORT` | 监听地址与端口，默认 `127.0.0.1:8765` |
 | `EMBODIT_SANDBOX=1` | 将客户端提交的路径限制在数据根目录 |
 | `EMBODIT_PYPI_MIRROR` | `tsinghua`、`official` 或可信 Simple Index URL |
 | `EMBODIT_CACHE_DIR` | 缓存、报告与后台任务状态目录 |
@@ -27,7 +27,7 @@ bash embodit.sh start /path/to/datasets
 | `EMBODIT_HDF5_FPS` | 已识别 HDF5 数据缺少 FPS 时的回退值 |
 | `EMBODIT_MCAP_GAP_S` | 单文件 MCAP 的 Episode 切分时间间隔 |
 
-内置服务通过明文 HTTP 传输 Bearer Token。请限制在 localhost 或可信私网；局域网使用前阅读 [SECURITY.md](../../SECURITY.md)。
+[安全策略](../../SECURITY.md)
 
 ## 2. 当前支持范围
 

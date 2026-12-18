@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
-import subprocess
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,11 +24,7 @@ def test_launch_is_unique_until_worker_claims_queued_job(tmp_path, monkeypatch):
     def spawn(*args, **kwargs):
         launches.append(args[0])
         assert Path(kwargs["cwd"]).is_dir()
-        if os.name == "nt":
-            assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
-            assert kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            assert kwargs["start_new_session"] is True
+        assert kwargs["start_new_session"] is True
         # A resume before Popen returns used to clear the launch reservation.
         qc_jobs.pause_job(tmp_path, "run")
         resumed = qc_jobs.resume_job(tmp_path, "run")
@@ -75,7 +69,7 @@ def test_cancel_paused_qc_is_durable_before_single_signal(tmp_path, monkeypatch)
     cancelled = qc_jobs.cancel_job(tmp_path, "paused")
     assert cancelled["pid"] is None
     assert qc_jobs.cancel_job(tmp_path, "paused") == cancelled
-    assert received == ([] if os.name == "nt" else [(42, signal.SIGTERM, "cancelled")])
+    assert received == [(42, signal.SIGTERM, "cancelled")]
 
 
 def test_history_filters_before_limiting_and_rechecks_only_stale_workers(tmp_path, monkeypatch):
@@ -144,77 +138,3 @@ def test_progress_bursts_are_bounded_and_still_cancellable(tmp_path: Path, monke
     assert worker.main() == 0
     assert signal.getsignal(signal.SIGTERM) == prior
     assert writes == ["running", "running", "cancelled"]
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Win32 process handles")
-def test_windows_checks_creation_time_without_signalling_pid(tmp_path, monkeypatch):
-    monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("Windows must not probe with os.kill"))
-    jobs.enqueue_job(tmp_path, job_id="owner", message="queued")
-    registered = jobs.start_worker(tmp_path, "owner", message="running")
-    assert jobs.worker_alive(registered)
-    assert not jobs.worker_alive({**registered, "workerStartTicks": "stale"})
-    assert not jobs.worker_alive({"pid": os.getpid()})
-    jobs.cancel_job(tmp_path, "owner")
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Win32 cancellation without console signals")
-def test_windows_worker_unwinds_even_without_progress_callbacks(tmp_path, monkeypatch):
-    jobs.enqueue_job(tmp_path, job_id="copying", message="queued")
-    monkeypatch.setattr(sys, "argv", ["worker", "--job-id", "copying", "--jobs-dir", str(tmp_path)])
-    monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("Must not kill the process"))
-    cleanup = []
-
-    def copy(*_args):
-        jobs.cancel_job(tmp_path, "copying")
-        try:
-            limit = time.monotonic() + 3
-            while time.monotonic() < limit:
-                time.sleep(0.02)
-            pytest.fail("Cancellation ignored during a long copy")
-        finally:
-            cleanup.append(True)
-
-    monkeypatch.setattr(convert_worker, "_run_job", copy)
-    assert convert_worker.main() == 0
-    assert cleanup == [True]
-    assert jobs.read_job(tmp_path, "copying")["status"] == "cancelled"
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows venv launcher and worker have distinct PIDs")
-def test_windows_detached_qc_recognizes_worker_after_venv_handoff(tmp_path, monkeypatch):
-    import settings
-    from qc.store import scan_info
-    from tests.test_convert_matrix import _write_minimal_v21
-
-    cache = tmp_path / "cache"
-    root = cache / "jobs"
-    monkeypatch.setenv("EMBODIT_CACHE_DIR", str(cache))
-    monkeypatch.setattr(settings, "QC_REPORT_DIR", cache / "reports")
-    job = qc_jobs.create_job(
-        dataset=_write_minimal_v21(tmp_path / "数据 #1"),
-        config={"runtime": {"sleepBetweenEpisodes": 10}},
-        jobs_dir=root,
-        use_cache=False,
-    )
-    job_id = job["jobId"]
-    qc_jobs.launch_detached_worker(job_id, root)
-    try:
-        deadline = time.monotonic() + 30
-        while True:
-            running = jobs.refresh_stored_job(root, job_id)
-            assert running["status"] in {"queued", "running"}, running["message"]
-            if running.get("current") == 1:
-                break
-            assert time.monotonic() < deadline, "Timed out waiting for Windows QC worker"
-            time.sleep(0.05)
-        assert jobs.worker_alive(running)
-        assert qc_jobs.pause_job(root, job_id)["status"] == "paused"
-        assert qc_jobs.resume_job(root, job_id)["pid"] == running["pid"]
-    finally:
-        qc_jobs.cancel_job(root, job_id)
-    deadline = time.monotonic() + 5
-    while jobs.worker_alive(running):
-        assert time.monotonic() < deadline, "Cancelled Windows worker did not exit"
-        time.sleep(0.05)
-    assert jobs.read_job(root, job_id)["status"] == "cancelled"
-    assert scan_info(Path(job["reportPath"]))["status"] == "cancelled"

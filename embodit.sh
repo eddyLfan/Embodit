@@ -3,6 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export UV_PROJECT_ENVIRONMENT="${SCRIPT_DIR}/.venv"
 STATE_DIR="${EMBODIT_STATE_DIR:-${SCRIPT_DIR}/.embodit}"
 
 mkdir -p "$STATE_DIR"
@@ -53,7 +54,7 @@ Usage: bash embodit.sh <command> [options]
 Commands:
   start [DATA_ROOT]    Start Embodit (default data root: current directory)
   setup                Install locked core dependencies without starting the service
-  stop                 Stop Embodit and clean up stray instances
+  stop                 Stop this checkout’s Embodit service
   restart [DATA_ROOT]  Restart Embodit
   status               Show whether Embodit is running
   logs [LINES]         Show recent logs (default: 50 lines)
@@ -62,7 +63,8 @@ Commands:
   recipe-compose ROBOT MODEL  Compose robot/model configs into a Recipe
   recipe-validate FILE Validate a deployment Recipe
   recipe-run FILE      Start and monitor a deployment Recipe
-  recipe-stop FILE     Stop services declared by a deployment Recipe
+  recipe-stop FILE     Stop remaining robot services after a disconnected session
+  forward-command [TARGET] [LOCAL_PORT] [--robot IP]  Print a Windows PowerShell command
   help                 Show this help
 
 Examples:
@@ -79,11 +81,13 @@ Examples:
   bash embodit.sh recipe-validate config/deployment/recipe.example.json
   bash embodit.sh recipe-run /path/to/my-deployment.json --mode dry_run
   bash embodit.sh recipe-stop /path/to/my-deployment.json
+  bash embodit.sh forward-command workspace --robot 192.0.2.20
 
-Optional env vars: EMBODY_ROOT, EMBODY_HOST, EMBODY_PORT,
-  EMBODY_PUBLIC_HOST, EMBODY_TOKEN, EMBODY_PROXY, EMBODIT_SANDBOX,
+Optional env vars: EMBODY_ROOT, EMBODY_PORT,
+  EMBODY_TOKEN, EMBODY_PROXY, EMBODIT_SANDBOX,
   EMBODIT_PYPI_MIRROR, EMBODIT_CACHE_DIR, EMBODIT_STATE_DIR,
-  EMBODIT_REVIEW_CONFIG, EMBODIT_HDF5_FPS, EMBODIT_MCAP_GAP_S
+  EMBODIT_REVIEW_CONFIG, EMBODIT_HDF5_FPS, EMBODIT_MCAP_GAP_S,
+  EMBODIT_SSH_TARGET, EMBODIT_FORWARD_PORT
 EOF
 }
 
@@ -99,6 +103,7 @@ running_pid() {
   local pid
   pid="$(read_pid)" || return 1
   kill -0 "$pid" 2>/dev/null || return 1
+  grep -Fxzq -- "${SCRIPT_DIR}/backend/app.py" "/proc/$pid/cmdline" 2>/dev/null || return 1
   printf '%s\n' "$pid"
 }
 
@@ -165,11 +170,6 @@ sync_environment() {
   configure_uv_network
   fingerprint="$(environment_fingerprint)"
   info "Preparing environment from uv.lock ..."
-  if [[ -n "${UV_DEFAULT_INDEX:-}" ]]; then
-    info "Package index: ${UV_DEFAULT_INDEX}"
-  elif [[ -n "${UV_INDEX_URL:-}" ]]; then
-    info "Package index: ${UV_INDEX_URL}"
-  fi
   if [[ -n "${UV_DEFAULT_INDEX:-}${UV_INDEX_URL:-}" ]]; then
     requirements_file="$(mktemp "${TMPDIR:-/tmp}/embodit-requirements.XXXXXX")"
     if ! (cd "$SCRIPT_DIR" && uv export --frozen --no-dev \
@@ -189,7 +189,7 @@ sync_environment() {
     fi
     rm -f "$requirements_file"
   else
-    (cd "$SCRIPT_DIR" && uv sync --frozen --no-dev)
+    (cd "$SCRIPT_DIR" && uv sync --frozen --no-dev --inexact --python python3) || return 1
   fi
   write_environment_stamp "$fingerprint"
 }
@@ -219,11 +219,10 @@ start_service() {
   fi
 
   local data_root="${1:-${EMBODY_ROOT:-${LEROBOT_ROOT:-}}}"
-  local host="${EMBODY_HOST:-${LEROBOT_HOST:-127.0.0.1}}"
+  local host="127.0.0.1"
   local port="${EMBODY_PORT:-${LEROBOT_PORT:-8765}}"
   local proxy="${EMBODY_PROXY:-${LEROBOT_PROXY:-}}"
-  local public_host="${EMBODY_PUBLIC_HOST:-${LEROBOT_PUBLIC_HOST:-localhost}}"
-  local token url pid start_ts sandbox_notice=""
+  local token url pid start_ts
 
   if [[ -z "$data_root" ]]; then
     data_root="$(pwd)"
@@ -248,17 +247,9 @@ start_service() {
     return 2
   fi
 
-  # A non-loopback listener is reachable by other machines. Unless the user
-  # explicitly chooses otherwise, confine every client-supplied path to the
-  # selected data root so a leaked token cannot expose the whole host.
-  if [[ -z "${EMBODIT_SANDBOX+x}" ]]; then
-    case "$host" in
-      127.0.0.1|localhost|::1) ;;
-      *)
-        export EMBODIT_SANDBOX=1
-        sandbox_notice="enabled automatically for non-loopback access"
-        ;;
-    esac
+  if [[ "${EMBODY_HOST:-127.0.0.1}" != 127.0.0.1 && "${EMBODY_HOST:-}" != localhost ]]; then
+    fail "Use loopback and 'bash embodit.sh forward-command' for Windows access."
+    return 2
   fi
 
   if pid="$(running_pid)"; then
@@ -275,9 +266,8 @@ import socket
 import sys
 
 host, port = sys.argv[1], int(sys.argv[2])
-connect_host = "127.0.0.1" if host in {"0.0.0.0", "localhost"} else host
 try:
-    with socket.create_connection((connect_host, port), timeout=0.3):
+    with socket.create_connection((host, port), timeout=0.3):
         raise SystemExit(0)
 except OSError:
     raise SystemExit(1)
@@ -297,7 +287,7 @@ PY
   fi
   printf '%s\n' "$token" >"$TOKEN_FILE"
   chmod 600 "$TOKEN_FILE"
-  url="http://${public_host}:${port}/?token=${token}"
+  url="http://${host}:${port}/?token=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=""))' <"$TOKEN_FILE")"
 
   if [[ -n "$proxy" ]]; then
     export http_proxy="$proxy" https_proxy="$proxy"
@@ -310,15 +300,8 @@ PY
   info "${DIM}----------------------------------------${RESET}"
   info "  Data root : ${data_root}"
   info "  Listen on : http://${host}:${port}"
-  if [[ -n "$sandbox_notice" ]]; then
-    info "  Path guard: ${sandbox_notice} (${data_root})"
-  elif [[ "${EMBODIT_SANDBOX:-}" =~ ^(1|true|yes)$ ]]; then
+  if [[ "${EMBODIT_SANDBOX:-}" =~ ^(1|true|yes)$ ]]; then
     info "  Path guard: enabled (${data_root})"
-  elif [[ "$host" != "127.0.0.1" && "$host" != "localhost" && "$host" != "::1" ]]; then
-    fail "  WARNING: Path guard explicitly disabled on non-loopback listener ${host}"
-    fail "           Authenticated clients can access paths allowed by this service account."
-  else
-    info "  Path guard: disabled (local trusted use)"
   fi
   info "  Log file  : ${LOG_FILE}"
   info ""
@@ -332,17 +315,17 @@ PY
 
   printf 'Starting server ... '
   start_ts=$SECONDS
-  nohup uv run --no-sync --project "$SCRIPT_DIR" \
-    python "${SCRIPT_DIR}/backend/app.py" \
+  nohup "${SCRIPT_DIR}/.venv/bin/python" "${SCRIPT_DIR}/backend/app.py" \
     --host "$host" \
     --port "$port" \
     --browse-root "$data_root" \
-    --token="$token" \
+    --token-file "$TOKEN_FILE" \
     >"$LOG_FILE" 2>&1 &
 
   pid=$!
   printf '%s\n' "$pid" >"$PID_FILE"
   printf '%s\n' "$url" >"$URL_FILE"
+  chmod 600 "$URL_FILE"
 
   if ! python3 - "$host" "$port" "$pid" <<'PY'
 import os
@@ -351,14 +334,13 @@ import sys
 import time
 
 host, port, pid = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-connect_host = "127.0.0.1" if host in {"0.0.0.0", "localhost"} else host
 for _ in range(480):
     try:
         os.kill(pid, 0)
     except OSError:
         raise SystemExit(1)
     try:
-        with socket.create_connection((connect_host, port), timeout=0.3):
+        with socket.create_connection((host, port), timeout=0.3):
             raise SystemExit(0)
     except OSError:
         time.sleep(0.25)
@@ -380,8 +362,10 @@ PY
   info "  ${BOLD}${url}${RESET}"
   info ""
   info "${DIM}The token is exchanged for a browser cookie on first visit;${RESET}"
-  info "${DIM}afterwards http://${public_host}:${port}/ works without it.${RESET}"
+  info "${DIM}afterwards http://${host}:${port}/ works without it.${RESET}"
   info ""
+  info "  Generate Windows SSH command on Linux:"
+  info "    bash embodit.sh forward-command workspace --robot ROBOT_IP"
   info "  Stop : bash ${SCRIPT_DIR}/embodit.sh stop"
   info "  Logs : bash ${SCRIPT_DIR}/embodit.sh logs -f"
 }
@@ -396,30 +380,18 @@ stop_service() {
   if pid="$(running_pid)"; then
     printf 'Stopping Embodit (pid %s) ... ' "$pid"
     kill "$pid"
-    for _ in $(seq 1 50); do
-      if ! kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
+    for _ in $(seq 1 450); do
+      running_pid >/dev/null || break
       sleep 0.1
     done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -9 "$pid" 2>/dev/null || true
-      printf '%s\n' "${GREEN}done${RESET} ${DIM}(forced)${RESET}"
-    else
-      printf '%s\n' "${GREEN}done${RESET}"
+    if running_pid >/dev/null; then
+      fail "Shutdown is still pending. Check the deployment and service log."
+      return 1
     fi
+    ok "done"
     stopped=1
   fi
   rm -f "$PID_FILE" "$URL_FILE"
-
-  # Also reap instances not tracked by the PID file (for example after a crash).
-  if pkill -f "${SCRIPT_DIR}/backend/app.py" 2>/dev/null; then
-    printf 'Cleaning up stray instances ... '
-    sleep 1
-    pkill -9 -f "${SCRIPT_DIR}/backend/app.py" 2>/dev/null || true
-    printf '%s\n' "${GREEN}done${RESET}"
-    stopped=1
-  fi
 
   if (( stopped == 1 )); then
     ok "Embodit stopped."
@@ -565,6 +537,7 @@ case "$command" in
   recipe-validate) run_recipe_cli validate "$@" ;;
   recipe-run) run_recipe_cli run "$@" ;;
   recipe-stop) run_recipe_cli stop "$@" ;;
+  forward-command) python3 "$SCRIPT_DIR/backend/forward.py" --state "$STATE_DIR" "$@" ;;
   help|-h|--help) usage ;;
   *)
     fail "Unknown command: ${command}"

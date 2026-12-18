@@ -1,4 +1,4 @@
-"""Run a Linux model wrapper for the lifetime of its foreground SSH pipe."""
+"""Run a Linux model wrapper for the lifetime of its parent workbench pipe."""
 
 import os
 import select

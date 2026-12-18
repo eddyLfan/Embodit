@@ -4,26 +4,14 @@
   "name": "Robot A + VLA Server",
   "hosts": {
     "model": {
-      "address": "192.0.2.10",
-      "port": 22,
-      "user": "model",
-      "auth": {
-        "type": "password_env",
-        "environment_variable": "MODEL_SSH_PASSWORD"
-      },
-      "host_key_policy": "accept-new",
-      "service_manager": "user"
+      "connection": "local"
     },
     "robot": {
-      "address": "192.0.2.20",
-      "port": 22,
       "user": "robot",
       "auth": {
-        "type": "password_env",
-        "environment_variable": "ROBOT_SSH_PASSWORD"
-      },
-      "host_key_policy": "accept-new",
-      "service_manager": "user"
+        "type": "key",
+        "identity_file": "~/.ssh/embodit_robot"
+      }
     }
   },
   "model": {
@@ -37,19 +25,17 @@
     "python_executable": "/path/to/model-env/bin/python",
     "load_kwargs": {},
     "predict_kwargs": {},
-    "startup_timeout_s": 180,
-    "restart": "on-failure"
+    "startup_timeout_s": 180
   },
   "tunnel": {
     "source_host": "robot",
     "destination_host": "model",
     "local_bind": "127.0.0.1",
-    "local_port": 8000,
+    "local_port": 8001,
     "remote_bind": "127.0.0.1",
     "remote_port": 8000,
     "server_alive_interval_s": 10,
     "server_alive_count_max": 3,
-    "restart": "always",
     "health_path": "/health",
     "startup_timeout_s": 30
   },

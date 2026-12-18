@@ -1,10 +1,4 @@
-"""Recipe deployment orchestration.
-
-Robot services use systemd. A model may also run in a foreground SSH session
-on a Linux container. Either target may be the Embodit machine itself;
-the robot client still owns the real-time observation/action loop and safety
-checks.
-"""
+"""Orchestrate a Linux model and a robot reached through the Windows bridge."""
 
 from __future__ import annotations
 
@@ -13,12 +7,10 @@ import math
 import os
 import re
 import secrets
-import shlex
-import subprocess
+import shutil
 import threading
 import time
 import uuid
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from enum import Enum
@@ -40,7 +32,8 @@ from .recipe import (
     redact_recipe,
 )
 from .recording import DeploymentVideoRecorder
-from .relay import WorkbenchRelay
+from .relay import RobotForward
+from .services import LocalModelManager, RemoteServiceManager
 from .telemetry import (
     CLIENT_RUNTIME_FIELDS,
     REPLAY_FIELDS,
@@ -70,344 +63,6 @@ class OrchestrationState(str, Enum):
 
 class StopRequested(RuntimeError):
     pass
-
-
-class RemoteServiceManager:
-    def __init__(self, runner: CommandRunner, host: RecipeHost, deployment_id: str):
-        self.runner = runner
-        self.host = host
-        self.deployment_id = deployment_id
-        self._home: str | None = None
-
-    @property
-    def systemctl(self) -> list[str]:
-        return ["systemctl"] if self.host.service_manager == "system" else ["systemctl", "--user"]
-
-    @property
-    def systemd_run(self) -> list[str]:
-        return ["systemd-run"] if self.host.service_manager == "system" else ["systemd-run", "--user"]
-
-    def home(self) -> str:
-        if self._home is None:
-            result = require_remote_ok(
-                self.runner.run(["python3", "-c", "from pathlib import Path; print(Path.home())"]),
-                "读取目标主机 HOME",
-            )
-            self._home = result.stdout.strip()
-            if not self._home.startswith("/"):
-                raise RuntimeError("目标主机 HOME 不是绝对路径")
-        return self._home
-
-    @property
-    def deployment_dir(self) -> str:
-        return f"{self.home()}/.embodit/deployments/{self.deployment_id}"
-
-    def write_file(self, path: str, payload: bytes, mode: int = 0o700) -> None:
-        writer = (
-            "import os,sys; p=sys.argv[1]; data=sys.stdin.buffer.read(); "
-            "os.makedirs(os.path.dirname(p), exist_ok=True); open(p,'wb').write(data); "
-            "os.chmod(p,int(sys.argv[2],8))"
-        )
-        require_remote_ok(
-            self.runner.run(["python3", "-c", writer, path, f"{mode:o}"], input_data=payload),
-            f"写入目标文件 {path}",
-        )
-
-    def unit_name(self, component: str) -> str:
-        safe = re.sub(r"[^A-Za-z0-9_.@-]", "-", self.deployment_id)
-        return f"embodit-{component}-{safe}.service"
-
-    def stop_other_units(self, component: str) -> list[str]:
-        """Stop stale Embodit units that would compete for one component role.
-
-        The deployment workbench intentionally owns one active robot/model stack
-        at a time.  Transient systemd units can survive an ungraceful backend
-        restart, so only checking the in-memory orchestration registry is not
-        sufficient.  Limit cleanup to Embodit's own component namespace and
-        never touch unrelated host services.
-        """
-        if not re.fullmatch(r"[A-Za-z0-9_.@-]+", component):
-            raise ValueError("组件名称非法")
-        current = self.unit_name(component)
-        result = self.runner.run(
-            [
-                *self.systemctl,
-                "list-units",
-                "--all",
-                "--state=active,activating,reloading",
-                "--plain",
-                "--no-legend",
-                f"embodit-{component}-*.service",
-            ],
-            timeout=15,
-        )
-        require_remote_ok(result, f"枚举残留 {component} 服务")
-        units: list[str] = []
-        for line in result.stdout.splitlines():
-            unit = line.strip().split(maxsplit=1)[0] if line.strip() else ""
-            if (
-                unit != current
-                and re.fullmatch(rf"embodit-{re.escape(component)}-[A-Za-z0-9_.@-]+\.service", unit)
-            ):
-                units.append(unit)
-        units = list(dict.fromkeys(units))
-        if not units:
-            return []
-        stopped = self.runner.run([*self.systemctl, "stop", *units], timeout=90)
-        require_remote_ok(stopped, f"清理残留 {component} 服务")
-        self.runner.run([*self.systemctl, "reset-failed", *units], timeout=15)
-        return units
-
-    def start(self, component: str, spec: CommandSpec, *, environment: dict[str, str] | None = None) -> str:
-        unit = self.unit_name(component)
-        wrapper = f"{self.deployment_dir}/{component}.sh"
-        script = self._wrapper(spec, environment or {})
-        self.write_file(wrapper, script.encode("utf-8"), 0o700)
-        self.stop(component, ignore_errors=True)
-        restart = {"no": "no", "on-failure": "on-failure", "always": "always"}[spec.restart]
-        command = [
-            *self.systemd_run,
-            f"--unit={unit}",
-            "--collect",
-            "--no-block",
-            f"--property=Restart={restart}",
-            "--property=RestartSec=2s",
-            wrapper,
-        ]
-        require_remote_ok(self.runner.run(command), f"启动 {component}")
-        return unit
-
-    def start_argv(
-        self,
-        component: str,
-        command: list[str],
-        *,
-        restart: str = "always",
-    ) -> str:
-        spec = CommandSpec(command=command, restart=restart)
-        return self.start(component, spec)
-
-    def stop(self, component: str, *, ignore_errors: bool = False) -> None:
-        unit = self.unit_name(component)
-        result = self.runner.run([*self.systemctl, "stop", unit], timeout=20)
-        if result.returncode != 0 and not ignore_errors and "not loaded" not in result.stderr.lower():
-            require_remote_ok(result, f"停止 {component}")
-        self.runner.run([*self.systemctl, "reset-failed", unit], timeout=10)
-        for _ in range(30):
-            loaded = self.runner.run([*self.systemctl, "show", "-p", "LoadState", "--value", unit], timeout=5)
-            if loaded.returncode != 0 or loaded.stdout.strip() in {"", "not-found"}:
-                break
-            time.sleep(0.1)
-
-    def request_stop(self, component: str) -> None:
-        """Queue a systemd stop without waiting for the unit to unload."""
-        unit = self.unit_name(component)
-        result = self.runner.run([*self.systemctl, "--no-block", "stop", unit], timeout=10)
-        if result.returncode != 0 and "not loaded" not in (result.stderr or "").lower():
-            require_remote_ok(result, f"请求停止 {component}")
-
-    def stop_many(self, components: list[str], *, ignore_errors: bool = False) -> None:
-        """Stop several managed units in one systemd/SSH round trip.
-
-        ``systemctl stop`` returns only after all requested units are inactive.
-        The per-unit unload wait in :meth:`stop` is useful before an immediate
-        restart, but it only adds latency when explicitly disconnecting a stack.
-        """
-        normalized = list(dict.fromkeys(component for component in components if component))
-        if not normalized:
-            return
-        units = [self.unit_name(component) for component in normalized]
-        result = self.runner.run([*self.systemctl, "stop", *units], timeout=30)
-        if result.returncode != 0 and not ignore_errors:
-            output = (result.stderr or result.stdout).lower()
-            if "not loaded" not in output and "not found" not in output:
-                require_remote_ok(result, f"停止组件 {', '.join(normalized)}")
-
-    def active(self, component: str) -> bool:
-        result = self.runner.run([*self.systemctl, "is-active", self.unit_name(component)], timeout=10)
-        return result.returncode == 0 and result.stdout.strip() == "active"
-
-    def status(self, component: str) -> dict[str, Any]:
-        """Return one diagnostic systemd snapshot without conflating probe errors with exits."""
-        properties = (
-            "LoadState,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts"
-        )
-        result = self.runner.run(
-            [*self.systemctl, "show", self.unit_name(component), f"--property={properties}"],
-            timeout=10,
-        )
-        values: dict[str, Any] = {
-            "probeOk": result.returncode == 0,
-            "returnCode": result.returncode,
-        }
-        for line in result.stdout.splitlines():
-            key, separator, value = line.partition("=")
-            if separator:
-                values[key] = value
-        if result.returncode != 0:
-            values["probeError"] = (result.stderr or result.stdout).strip()[-500:]
-        return values
-
-    def logs(self, component: str, lines: int = 100) -> dict[str, Any]:
-        lines = max(1, min(int(lines), 1000))
-        journal = ["journalctl"] if self.host.service_manager == "system" else ["journalctl", "--user"]
-        result = self.runner.run(
-            [*journal, "--no-pager", "-u", self.unit_name(component), "-n", str(lines), "-o", "short-iso"],
-            timeout=15,
-        )
-        return {
-            "component": component,
-            "unit": self.unit_name(component),
-            "lines": (result.stdout or result.stderr).splitlines(),
-            "returnCode": result.returncode,
-        }
-
-    @staticmethod
-    def _wrapper(spec: CommandSpec, extra_environment: dict[str, str]) -> str:
-        lines = ["#!/usr/bin/env bash", "set -eo pipefail"]
-        lines.extend(f"source {shlex.quote(path)}" for path in spec.setup)
-        lines.append("set -u")
-        environment = {**spec.environment, **extra_environment}
-        lines.extend(f"export {key}={shlex.quote(value)}" for key, value in environment.items())
-        if spec.workdir:
-            lines.append(f"cd {shlex.quote(spec.workdir)}")
-        lines.append("exec " + shlex.join(spec.command))
-        return "\n".join(lines) + "\n"
-
-
-class SSHModelManager(RemoteServiceManager):
-    """Own exactly one foreground SSH session. Never search for remote PIDs."""
-
-    def __init__(self, runner, host, deployment_id):
-        super().__init__(runner, host, deployment_id)
-        self.instance_id = ""
-        self.process: subprocess.Popen[bytes] | None = None
-        self._reader: threading.Thread | None = None
-        self._lines: deque[str] = deque(maxlen=1000)
-
-    @property
-    def deployment_dir(self) -> str:
-        return f"{super().deployment_dir}/ssh-{self.instance_id}"
-
-    def prepare(self) -> None:
-        if self.active("model"):
-            raise RuntimeError("SSH 模型仍在运行")
-        self.stop("model")
-        self.instance_id = secrets.token_hex(16)
-        self._lines = deque(maxlen=1000)
-        require_remote_ok(self.runner.run([
-            "python3", "-c", "import os,sys; os.makedirs(sys.argv[1],mode=0o700)", self.deployment_dir,
-        ]), "创建本次 SSH 模型的私有目录")
-
-    def stop_other_units(self, component: str) -> list[str]:
-        return []
-
-    def start(self, component, spec, *, environment=None):
-        if component != "model" or not self.instance_id or self.process is not None:
-            raise ValueError("SSH 前台模式只允许启动本次准备的模型")
-        wrapper = f"{self.deployment_dir}/model.sh"
-        script = self._wrapper(spec, {"PYTHONUNBUFFERED": "1", **(environment or {})})
-        self.write_file(wrapper, script.encode("utf-8"), 0o700)
-        guard = (Path(__file__).with_name("assets") / "ssh_model_guard.py").read_text(encoding="utf-8")
-        process = self.runner.open_session(["python3", "-c", guard, wrapper])
-        self.process = process
-        lines = self._lines
-
-        def drain() -> None:
-            with process.stdout as stream:
-                while chunk := stream.readline(4096):
-                    lines.append(chunk.decode("utf-8", errors="replace").rstrip())
-
-        self._reader = threading.Thread(target=drain, name="embodit-ssh-model", daemon=True)
-        try:
-            self._reader.start()
-        except Exception:
-            self._reader = None
-            self.stop(component)
-            raise
-        return f"ssh-model-{self.instance_id}"
-
-    def active(self, component: str) -> bool:
-        return component == "model" and self.process is not None and self.process.poll() is None
-
-    def check_running(self) -> None:
-        if not self.active("model"):
-            if self._reader:
-                self._reader.join(timeout=0.2)
-            detail = self.logs("model", 5)["stdout"][-1000:]
-            raise RuntimeError(f"SSH 模型进程已退出：{detail}")
-
-    def wait_ready(self, runner, health: HealthCheck, check_stop: Callable[[], None]) -> None:
-        # The listening socket belongs to the model runner itself. Another
-        # service on this port must never satisfy the deployment's health gate.
-        probe = (
-            "import http.client,sys,urllib.parse; u=urllib.parse.urlsplit(sys.argv[1]); "
-            "c=http.client.HTTPConnection(u.hostname,u.port,timeout=3); "
-            "c.request('GET', u.path); r=c.getresponse(); "
-            "print(r.read(1000000).decode() if r.status==200 else '{}')"
-        )
-        deadline = time.monotonic() + health.startup_timeout_s
-        last_error = ""
-        while time.monotonic() < deadline:
-            check_stop()
-            self.check_running()
-            result = runner.run(["python3", "-c", probe, health.url], timeout=8)
-            self.check_running()
-            if result.returncode == 0:
-                try:
-                    body = json.loads(result.stdout)
-                except ValueError:
-                    body = None
-                if not isinstance(body, dict) or body.get("instanceId") != self.instance_id:
-                    raise RuntimeError("模型端口响应来自其他实例，请检查端口占用")
-                if body.get("ready") is True:
-                    return
-                last_error = str(body.get("error") or "模型尚未就绪")
-            else:
-                last_error = result.stderr[-500:]
-            time.sleep(health.interval_s)
-        raise TimeoutError(f"SSH 模型健康检查超时：{last_error}")
-
-    def status(self, component: str) -> dict[str, Any]:
-        if self.active(component):
-            return {"probeOk": True, "ActiveState": "active", "SubState": "running"}
-        code = self.process.returncode if self.process else None
-        return {"probeOk": True, "ActiveState": "inactive", "SubState": "exited", "Result": str(code)}
-
-    def logs(self, component: str, lines: int = 100) -> dict[str, Any]:
-        tail = list(self._lines)[-max(1, min(1000, int(lines))):]
-        return {"component": component, "unit": f"ssh-model-{self.instance_id}",
-                "stdout": "\n".join(tail), "stderr": "", "returnCode": 0}
-
-    def stop_many(self, components: list[str], *, ignore_errors: bool = False) -> None:
-        if "model" in components:
-            self.stop("model", ignore_errors=ignore_errors)
-
-    def stop(self, component: str, *, ignore_errors: bool = False) -> None:
-        process = self.process
-        if component != "model" or process is None:
-            return
-        try:
-            process.stdin.close()
-        except BrokenPipeError:
-            pass
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            # Only end our local SSH client. Its remote guardian observes EOF.
-            process.kill()
-            process.wait(timeout=5)
-            if not ignore_errors:
-                raise RuntimeError("SSH 会话关闭超时，无法确认模型已退出") from None
-        finally:
-            if self._reader:
-                self._reader.join(timeout=1)
-            self.process = None
-
-
-def _service_manager(runner, host: RecipeHost, deployment_id: str) -> RemoteServiceManager:
-    manager = SSHModelManager if host.service_manager == "ssh" else RemoteServiceManager
-    return manager(runner, host, deployment_id)
 
 
 class DeploymentOrchestration:
@@ -494,12 +149,9 @@ class DeploymentOrchestration:
         self._arm_token: str | None = None
         self._arm_expires_ns = 0
         self._runners: dict[str, CommandRunner] = {}
-        self._managers: dict[str, RemoteServiceManager] = {}
+        self._managers: dict[str, RemoteServiceManager | LocalModelManager] = {}
         self._robot_home: str | None = None
-        self._model_home: str | None = None
-        self._relay: WorkbenchRelay | None = None
-        self._tunnel_key: str | None = None
-        self._tunnel_known_hosts: str | None = None
+        self._relay: RobotForward | None = None
         records = self.root / "runs"
         private_directory(records)
         self._record_path = records / f"{self.id}.jsonl"
@@ -515,7 +167,10 @@ class DeploymentOrchestration:
         for name, host in recipe.hosts.items():
             runner = factory(name, host)
             self._runners[name] = runner
-            self._managers[name] = _service_manager(runner, host, recipe.deployment_id)
+            self._managers[name] = (
+                LocalModelManager() if name == self.model_host_name
+                else RemoteServiceManager(runner, host, recipe.deployment_id)
+            )
         self._record("created", mode=self.mode)
         if self._pose_store_warning:
             self._record("pose_store_load_failed", reason=self._pose_store_warning)
@@ -564,7 +219,7 @@ class DeploymentOrchestration:
         return self._runners[self.robot_host_name]
 
     @property
-    def model_manager(self) -> RemoteServiceManager:
+    def model_manager(self) -> LocalModelManager:
         return self._managers[self.model_host_name]
 
     @property
@@ -583,11 +238,15 @@ class DeploymentOrchestration:
         if stopped:
             self._record("stale_component_units_stopped", component=component, units=stopped)
 
+    @staticmethod
+    def _require_real_model(recipe: DeploymentRecipe) -> None:
+        if recipe.model.entrypoint == PROBE_ENTRYPOINT:
+            raise ValueError("连接测试模型仅用于测试推理链路，请先切换到真实模型")
+
     def start(self, *, task_prompt: str | None = None) -> dict[str, Any]:
         monitor_thread: threading.Thread | None = None
         with self._lock:
-            if self.recipe.model.entrypoint == PROBE_ENTRYPOINT:
-                raise ValueError("连接测试模型不生成动作，请先切换到真实模型")
+            self._require_real_model(self.recipe)
             self._check_transports_unlocked(*self.recipe.hosts.values())
             if self._offline_inference_active:
                 raise ValueError("离线评测正在进行，不能启动本体链路")
@@ -643,6 +302,7 @@ class DeploymentOrchestration:
     def connect_robot(self) -> dict[str, Any]:
         """Start a read-only robot observation link without the model or actions."""
         with self._lock:
+            self._require_real_model(self.recipe)
             self._check_transports_unlocked(self.recipe.hosts[self.robot_host_name])
             if self._offline_inference_active:
                 raise ValueError("离线评测正在进行，不能连接本体")
@@ -713,7 +373,6 @@ class DeploymentOrchestration:
         """Upgrade an observation-only link to Dry Run while preserving ROS state."""
         try:
             self._step("observation_client_stop", self._stop_observation_client)
-            self._step("tunnel_credentials", self._ensure_tunnel_credentials)
             self._step("tunnel", self._start_tunnel)
             self._step("tunnel_health", self._wait_tunnel_health)
             self._step("client", self._start_client)
@@ -922,6 +581,7 @@ class DeploymentOrchestration:
 
     def prepare_model(self) -> dict[str, Any]:
         with self._lock:
+            self._require_real_model(self.recipe)
             self._refresh_foreground_model_unlocked()
             self._check_transports_unlocked(self.recipe.hosts[self.model_host_name])
             if self.state == OrchestrationState.FAULT and self._has_active_components_unlocked():
@@ -1049,6 +709,7 @@ class DeploymentOrchestration:
         """
         replacement = parse_recipe(raw_recipe)
         with self._lock:
+            self._require_real_model(replacement)
             self._check_transports_unlocked(replacement.hosts[replacement.model.host or ""])
             if self._offline_inference_active:
                 raise ValueError("离线评测正在进行，不能切换模型")
@@ -1135,14 +796,7 @@ class DeploymentOrchestration:
                 model_host = replacement.model.host or ""
                 runner = self._runner_factory(model_host, replacement.hosts[model_host])
                 self._runners[model_host] = runner
-                self._managers[model_host] = _service_manager(
-                    runner,
-                    replacement.hosts[model_host],
-                    replacement.deployment_id,
-                )
-                self._model_home = None
-                self._tunnel_key = None
-                self._tunnel_known_hosts = None
+                self._managers[model_host] = LocalModelManager()
                 self.model_io = None
                 self.runtime_timing = None
                 self.scheduler_status = None
@@ -1190,11 +844,10 @@ class DeploymentOrchestration:
         model_prepared = False
         try:
             self._step("precheck", self._precheck)
-            self._step("tunnel_credentials", self._ensure_tunnel_credentials)
             self._step("model", self._start_model)
             self._step("model_health", self._wait_model_health)
             model_prepared = True
-            self._run_after_model_steps(include_tunnel_credentials=False)
+            self._run_after_model_steps()
         except StopRequested:
             self._record("start_cancelled")
         except Exception as error:  # noqa: BLE001
@@ -1226,11 +879,9 @@ class DeploymentOrchestration:
             if self._stop_requested.is_set() and self.state not in {OrchestrationState.STOPPED, OrchestrationState.FAULT}:
                 self._rollback(emergency=False)
 
-    def _run_after_model_steps(self, *, include_tunnel_credentials: bool = True) -> None:
+    def _run_after_model_steps(self) -> None:
         if self.mode != "dry_run":
             raise RuntimeError("部署启动链路只能进入 Dry Run；Live 必须通过确认门控")
-        if include_tunnel_credentials:
-            self._step("tunnel_credentials", self._ensure_tunnel_credentials)
         self._step("tunnel", self._start_tunnel)
         self._step("tunnel_health", self._wait_tunnel_health)
         self._step("ros", self._start_ros)
@@ -1266,41 +917,36 @@ class DeploymentOrchestration:
             item.update({"status": "passed", "finishedNs": time.time_ns()})
             self._record("step_passed", step=name)
 
-    def _precheck_hosts(self, names: tuple[str, ...]) -> None:
+    def _probe_host(self, name: str) -> dict[str, Any]:
+        host = self.recipe.hosts[name]
         probe = (
-            "import json,platform,shutil; "
+            "import json,os,platform,pwd,shutil; "
             "print(json.dumps({'hostname':platform.node(),'python':platform.python_version(),"
-            "'system':platform.system(),'bash':shutil.which('bash'),"
-            "'systemctl':shutil.which('systemctl'),'systemd_run':shutil.which('systemd-run'),"
-            "'ssh':shutil.which('ssh'),'ssh_keygen':shutil.which('ssh-keygen'),"
-            "'ssh_keyscan':shutil.which('ssh-keyscan')}))"
+            "'user':pwd.getpwuid(os.geteuid()).pw_name,'home':os.path.expanduser('~'),"
+            "'system':platform.system(),'bash':shutil.which('bash'),'ssh':shutil.which('ssh'),"
+            "'systemctl':shutil.which('systemctl'),'systemd_run':shutil.which('systemd-run')}))"
         )
-        for name in names:
-            runner = self._runners[name]
-            result = require_remote_ok(runner.run(["python3", "-c", probe]), f"探测主机 {name}")
-            info = json.loads(result.stdout)
-            host = self.recipe.hosts[name]
-            if host.service_manager == "ssh":
-                if info.get("system") != "Linux" or not info.get("bash"):
-                    raise RuntimeError("SSH 前台模型需要 Linux、python3 和 bash")
-            elif not info.get("systemctl") or not info.get("systemd_run"):
-                raise RuntimeError(f"主机 {name} 缺少 systemctl/systemd-run")
-            if name == self.robot_host_name and self._needs_robot_ssh() and not all(
-                info.get(key) for key in ("ssh", "ssh_keygen", "ssh_keyscan")
-            ):
-                raise RuntimeError("本体主机缺少 ssh/ssh-keygen/ssh-keyscan")
-            if host.connection == "local":
-                import pwd
+        timeout = host.connect_timeout_s + 5 if host.connection == "ssh" else 5
+        result = require_remote_ok(
+            self._runners[name].run(["python3", "-c", probe], timeout=timeout),
+            f"探测主机 {name}",
+        )
+        info = json.loads(result.stdout)
+        if info.get("system") != "Linux":
+            raise RuntimeError(f"主机 {name} 需要 Linux")
+        required = ("bash", "ssh") if name == self.model_host_name else ("systemctl", "systemd_run")
+        missing = [key for key in required if not info.get(key)]
+        if missing:
+            raise RuntimeError("缺少命令：" + ", ".join(missing))
+        if info.get("user") != host.user:
+            raise RuntimeError(f"配置用户 {host.user} 与运行用户 {info.get('user')} 不一致")
+        return info
 
-                actual_user = pwd.getpwuid(os.geteuid()).pw_name
-                if host.user != actual_user:
-                    raise RuntimeError(
-                        f"本地主机 {name} user={host.user} 与 Embodit 运行用户 {actual_user} 不一致"
-                    )
-            if name == self.model_host_name:
-                self._model_home = self.model_manager.home()
+    def _precheck_hosts(self, names: tuple[str, ...]) -> None:
+        for name in names:
+            info = self._probe_host(name)
             if name == self.robot_host_name:
-                self._robot_home = self.robot_manager.home()
+                self._robot_home = info["home"]
 
     def _precheck(self) -> None:
         self._precheck_hosts(tuple(self._runners))
@@ -1333,38 +979,10 @@ class DeploymentOrchestration:
 
         add("recipe.schema", "pass", "Recipe schema 有效", version=self.recipe.version)
 
-        probe = (
-            "import json,os,platform,pwd,shutil; "
-            "print(json.dumps({'hostname':platform.node(),'python':platform.python_version(),"
-            "'user':pwd.getpwuid(os.geteuid()).pw_name,'home':os.path.expanduser('~'),"
-            "'system':platform.system(),'bash':shutil.which('bash'),"
-            "'systemctl':shutil.which('systemctl'),'systemd_run':shutil.which('systemd-run'),"
-            "'ssh':shutil.which('ssh'),'ssh_keygen':shutil.which('ssh-keygen'),"
-            "'ssh_keyscan':shutil.which('ssh-keyscan')}))"
-        )
         reachable: set[str] = set()
-        for name, runner in self._runners.items():
-            host = self.recipe.hosts[name]
+        for name, host in self.recipe.hosts.items():
             try:
-                result = require_remote_ok(
-                    runner.run(["python3", "-c", probe], timeout=host.connect_timeout_s + 5),
-                    f"探测主机 {name}",
-                )
-                info = json.loads(result.stdout)
-                if host.service_manager == "ssh" and info.get("system") != "Linux":
-                    raise RuntimeError("SSH 前台模型需要 Linux")
-                required = ("bash",) if host.service_manager == "ssh" else ("systemctl", "systemd_run")
-                missing = [key for key in required if not info.get(key)]
-                if name == self.robot_host_name and self._needs_robot_ssh():
-                    missing.extend(
-                        key for key in ("ssh", "ssh_keygen", "ssh_keyscan") if not info.get(key)
-                    )
-                if host.connection == "local" and info.get("user") != host.user:
-                    raise RuntimeError(
-                        f"配置用户 {host.user} 与 Embodit 运行用户 {info.get('user')} 不一致"
-                    )
-                if missing:
-                    raise RuntimeError("缺少命令：" + ", ".join(missing))
+                info = self._probe_host(name)
                 reachable.add(name)
                 add(
                     f"host.{name}.connectivity",
@@ -1385,8 +1003,8 @@ class DeploymentOrchestration:
 
         for name in sorted(reachable):
             manager = self._managers[name]
-            if self.recipe.hosts[name].service_manager == "ssh":
-                add(f"host.{name}.ssh", "pass", f"主机 {name} 支持 SSH 前台模型运行")
+            if name == self.model_host_name:
+                add(f"host.{name}.process", "pass", "Linux 工作台支持本机模型进程")
                 continue
             try:
                 command = [
@@ -1411,26 +1029,8 @@ class DeploymentOrchestration:
                     error=str(error),
                 )
 
-        if self._uses_workbench_relay() and {self.robot_host_name, self.model_host_name} <= reachable:
-            add("tunnel.workbench", "warning", "推理流量经过工作台，启动时检查两端 SSH 转发权限")
-        elif self.robot_host_name in reachable and self._needs_robot_ssh():
-            address, port = self._model_ssh_endpoint()
-            # Check the actual network path from the client host. This does not
-            # create a tunnel, authenticate to the model or install any keys.
-            target = f"{address}:{port}"
-            try:
-                result = self.robot_runner.run(
-                    ["python3", "-c", (
-                        "import socket,sys; "
-                        "socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=5).close()"
-                    ), address, str(port)],
-                    timeout=12,
-                )
-                require_remote_ok(result, "本体到模型主机的连接检查")
-                add("tunnel.reachability", "pass", f"本体可连接模型主机的 SSH 端口 {target}", target=target)
-            except Exception as error:  # noqa: BLE001
-                add("tunnel.reachability", "fail", f"本体无法连接模型主机 {target}，请检查路由及隧道地址",
-                    target=target, error=str(error))
+        if self.robot_host_name in reachable:
+            add("tunnel.windows", "warning", "本体 SSH 已连通，推理转发权限需通过链路测试验证")
 
         if self.model_host_name in reachable:
             model = self.recipe.model
@@ -1439,29 +1039,16 @@ class DeploymentOrchestration:
                 "checkpoint": model.checkpoint,
                 "source_path": model.source_path,
             }
-            path_probe = (
-                "import json,os,shutil,sys; p=json.loads(sys.argv[1]); exe=sys.argv[2]; "
-                "r={k:{'path':v,'exists':(os.path.exists(os.path.expanduser(v)) if v else None)} "
-                "for k,v in p.items()}; "
-                "r['python_executable']={'path':exe,'exists':bool((os.path.isfile(os.path.expanduser(exe)) "
-                "and os.access(os.path.expanduser(exe),os.X_OK)) if '/' in exe else shutil.which(exe))}; "
-                "print(json.dumps(r))"
-            )
             try:
-                result = require_remote_ok(
-                    self.model_runner.run(
-                        [
-                            "python3",
-                            "-c",
-                            path_probe,
-                            json.dumps(paths),
-                            model.python_executable,
-                        ],
-                        timeout=15,
-                    ),
-                    "检查模型环境路径",
-                )
-                details = json.loads(result.stdout)
+                details = {
+                    key: {"path": value, "exists": Path(value).expanduser().exists() if value else None}
+                    for key, value in paths.items()
+                }
+                executable = model.python_executable
+                details["python_executable"] = {
+                    "path": executable,
+                    "exists": shutil.which(os.path.expanduser(executable)) is not None,
+                }
                 missing: list[str] = []
                 for key in ("workdir", "checkpoint", "source_path", "python_executable"):
                     item = details.get(key) or {}
@@ -1550,133 +1137,22 @@ class DeploymentOrchestration:
             "note": "预检不会启动模型、ROS、本体或发送动作；启动阶段会重复全部强制 readiness 检查。",
         }
 
-    def _uses_direct_model_connection(self) -> bool:
-        robot = self.recipe.hosts[self.robot_host_name]
-        model = self.recipe.hosts[self.model_host_name]
-        return (robot.connection == model.connection == "local") or self.robot_host_name == self.model_host_name or (
-            robot.connection == model.connection == "ssh"
-            and (robot.address, robot.port, robot.user) == (model.address, model.port, model.user)
-        )
-
-    def _uses_workbench_relay(self) -> bool:
-        return self.recipe.hosts[self.model_host_name].tunnel_via == "workbench"
-
-    def _needs_robot_ssh(self) -> bool:
-        return not self._uses_direct_model_connection() and not self._uses_workbench_relay()
-
-    def _model_ssh_endpoint(self) -> tuple[str, int]:
-        host = self.recipe.hosts[self.model_host_name]
-        return host.tunnel_address or host.address, host.tunnel_port or host.port
-
     def _robot_model_endpoint(self) -> str:
-        tunnel = self.recipe.tunnel
-        bind, port = (tunnel.remote_bind, tunnel.remote_port) if self._uses_direct_model_connection() else (tunnel.local_bind, tunnel.local_port)
-        if bind in {"0.0.0.0", "::", "[::]"}:
-            bind = "127.0.0.1"
-        if ":" in bind and not bind.startswith("["):
-            bind = f"[{bind}]"
-        return f"http://{bind}:{port}"
-
-    def _ensure_tunnel_credentials(self) -> None:
-        if not self._needs_robot_ssh():
-            return
-        # Host homes are cached by preflight, but a model switch deliberately
-        # replaces the model runner and invalidates its cache.  Resolve either
-        # missing value lazily as well so reconnect/evaluation paths never fail
-        # with an opaque AssertionError after a successful switch.
-        if not self._robot_home:
-            self._robot_home = self.robot_manager.home()
-        if not self._model_home:
-            self._model_home = self.model_manager.home()
-        base = f"{self._robot_home}/.embodit/deployments/{self.recipe.deployment_id}"
-        key_path = f"{base}/keys/model_tunnel"
-        known_hosts = f"{base}/known_hosts"
-        ssh_address, ssh_port = self._model_ssh_endpoint()
-        scanner = r"""
-import os, subprocess, sys
-host, port, path = sys.argv[1:]
-result = subprocess.run(['ssh-keyscan','-T','5','-p',port,host], capture_output=True, text=True, check=False)
-lines = [line for line in result.stdout.splitlines() if line and not line.startswith('#')]
-if not lines: raise SystemExit(result.stderr or 'ssh-keyscan returned no keys')
-os.makedirs(os.path.dirname(path), exist_ok=True)
-# Keep existing pins for this server. Other model hosts may share the deployment.
-records = [line.split()[:3] for line in lines if len(line.split()) >= 3]
-if not records: raise SystemExit('Invalid model host key data')
-existing = []
-if os.path.exists(path):
-    with open(path) as stream:
-        existing = [line.split()[:3] for line in stream if line.strip() and not line.startswith('#')]
-pinned = [row for row in existing if row and row[0].lower() == records[0][0].lower()]
-if pinned:
-    if not any(row[1:] == key[1:] for row in pinned for key in records):
-        raise SystemExit('Model SSH host key changed. Verify the host before updating the saved key.')
-else:
-    with open(path, 'a') as stream:
-        stream.write('\n'.join(lines) + '\n')
-    os.chmod(path, 0o600)
-""".strip()
-        require_remote_ok(
-            self.robot_runner.run(
-                ["python3", "-c", scanner, ssh_address, str(ssh_port), known_hosts],
-                timeout=12,
-            ),
-            "固定模型服务器 host key",
-        )
-        generator = """
-import os, subprocess, sys
-path = sys.argv[1]
-os.makedirs(os.path.dirname(path), exist_ok=True)
-if not os.path.exists(path):
-    subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-C',sys.argv[2],'-f',path], check=True)
-os.chmod(path, 0o600)
-print(open(path + '.pub').read().strip())
-""".strip()
-        result = require_remote_ok(
-            self.robot_runner.run(
-                ["python3", "-c", generator, key_path, f"embodit:{self.recipe.deployment_id}"],
-                timeout=20,
-            ),
-            "生成本体隧道密钥",
-        )
-        public_key = result.stdout.strip()
-        parts = public_key.split()
-        if len(parts) < 2 or not parts[0].startswith("ssh-"):
-            raise RuntimeError("本体生成了无效 SSH 公钥")
-        restricted = (
-            f'restrict,port-forwarding,permitopen="{self.recipe.tunnel.remote_bind}:{self.recipe.tunnel.remote_port}" '
-            f"{parts[0]} {parts[1]} embodit:{self.recipe.deployment_id}"
-        )
-        installer = r"""
-import os, sys
-home, deployment = sys.argv[1:]
-line = sys.stdin.read().strip()
-ssh_dir = os.path.join(home, '.ssh'); os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
-path = os.path.join(ssh_dir, 'authorized_keys')
-existing = open(path).read().splitlines() if os.path.exists(path) else []
-marker = 'embodit:' + deployment
-existing = [item for item in existing if not (
-    item.startswith('restrict,port-forwarding,permitopen=') and item.rstrip().endswith(' ' + marker)
-)]
-existing.append(line)
-with open(path, 'w') as handle: handle.write('\n'.join(existing) + '\n')
-os.chmod(path, 0o600)
-""".strip()
-        require_remote_ok(
-            self.model_runner.run(
-                ["python3", "-c", installer, self._model_home, self.recipe.deployment_id],
-                input_data=restricted.encode("utf-8"),
-            ),
-            "安装本体到模型服务器的隧道公钥",
-        )
-        self._tunnel_key = key_path
-        self._tunnel_known_hosts = known_hosts
+        return f"http://127.0.0.1:{self.recipe.tunnel.local_port}"
 
     def _start_model(self) -> None:
+        manager = self.model_manager
+        manager.prepare()
+        try:
+            self._launch_model()
+        except BaseException:
+            manager.stop("model")
+            raise
+
+    def _launch_model(self) -> None:
+        manager = self.model_manager
         configured = self.recipe.model
         service = configured
-        manager = self.model_manager
-        if isinstance(manager, SSHModelManager):
-            manager.prepare()
         managed_providers = {
             "python": None,
             "openpi": "model_adapters:OpenPIAdapter",
@@ -1684,21 +1160,13 @@ os.chmod(path, 0o600)
             "starvla": "model_adapters:StarVLAAdapter",
         }
         if configured.provider in managed_providers:
-            remote_script = f"{self.model_manager.deployment_dir}/model_runner.py"
-            remote_config = f"{self.model_manager.deployment_dir}/model_runner.json"
+            runner_path = f"{self.model_manager.deployment_dir}/model_runner.json"
             assets = Path(__file__).with_name("assets")
-            self.model_manager.write_file(remote_script, (assets / "model_runner.py").read_bytes(), 0o700)
             entrypoint = configured.entrypoint
             load_kwargs = dict(configured.load_kwargs)
             if configured.action_horizon is not None:
                 load_kwargs["action_horizon"] = configured.action_horizon
             if configured.provider != "python":
-                remote_adapters = f"{self.model_manager.deployment_dir}/model_adapters.py"
-                self.model_manager.write_file(
-                    remote_adapters,
-                    (assets / "model_adapters.py").read_bytes(),
-                    0o600,
-                )
                 entrypoint = managed_providers[configured.provider]
                 source_suffix = {
                     "openpi": "third_party/models/openpi/src",
@@ -1720,14 +1188,13 @@ os.chmod(path, 0o600)
                 "maximum_request_bytes": configured.maximum_request_bytes,
                 "module_search_path": configured.workdir,
             }
-            if isinstance(manager, SSHModelManager):
-                runner_config["instance_id"] = manager.instance_id
+            runner_config["instance_id"] = manager.instance_id
             if configured.provider == "python" and configured.source_path:
                 runner_config["module_search_path"] = configured.source_path
                 if configured.workdir and configured.workdir != configured.source_path:
                     runner_config["workdir"] = configured.workdir
             self.model_manager.write_file(
-                remote_config,
+                runner_path,
                 (json.dumps(runner_config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
                 0o600,
             )
@@ -1735,20 +1202,16 @@ os.chmod(path, 0o600)
                 update={
                     "command": [
                         configured.python_executable,
-                        remote_script,
+                        str(assets / "model_runner.py"),
                         "--config",
-                        remote_config,
+                        runner_path,
                         "--host",
                         self.recipe.tunnel.remote_bind,
                         "--port",
                         str(self.recipe.tunnel.remote_port),
                     ],
-                    # A failed multi-gigabyte checkpoint load must report once,
-                    # not enter an unbounded systemd/OOM restart loop.
-                    "restart": "no",
                 }
             )
-        self._clear_stale_component_units(self.model_manager, "model")
         unit = self.model_manager.start("model", service)
         self.components["model"] = {"active": True, "unit": unit, "host": self.model_host_name}
 
@@ -1774,73 +1237,29 @@ os.chmod(path, 0o600)
         try:
             self._wait_health(self.model_runner, health, ros=None, model_endpoint=True)
         except Exception:
-            if isinstance(self.model_manager, SSHModelManager):
-                self.model_manager.stop("model")
-                self.components["model"]["active"] = False
+            self.model_manager.stop("model")
+            self.components["model"]["active"] = False
             raise
 
     def _stop_tunnel(self) -> None:
         if self._relay is not None:
             self._relay.stop()
             self._relay = None
-        elif not self._uses_workbench_relay():
-            self.robot_manager.stop("tunnel")
 
     def _start_tunnel(self) -> None:
-        if self._uses_direct_model_connection():
-            self.components["tunnel"] = {"active": False, "transport": "direct", "host": self.robot_host_name}
-            return
-        if self._uses_workbench_relay():
-            if self._relay is not None:
-                self._stop_tunnel()
-            relay = WorkbenchRelay(self.robot_runner, self.model_runner, self.recipe.tunnel)
-            self._relay = relay
-            try:
-                relay.start()
-                self._check_stop()
-            except Exception as error:
-                relay.stop()
-                detail = relay.logs(5)["stdout"]
-                if isinstance(error, StopRequested) or not detail:
-                    raise
-                raise RuntimeError(f"{error}：{detail}") from error
-            self.components["tunnel"] = {"active": True, "transport": "workbench", "host": "workbench"}
-            return
-        if not self._tunnel_key or not self._tunnel_known_hosts:
-            raise RuntimeError("隧道凭据尚未准备")
-        destination = self.recipe.hosts[self.model_host_name]
-        ssh_address, ssh_port = self._model_ssh_endpoint()
-        tunnel = self.recipe.tunnel
-        command = [
-            "ssh",
-            "-N",
-            "-L",
-            f"{tunnel.local_bind}:{tunnel.local_port}:{tunnel.remote_bind}:{tunnel.remote_port}",
-            "-p",
-            str(ssh_port),
-            "-i",
-            self._tunnel_key,
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            f"UserKnownHostsFile={self._tunnel_known_hosts}",
-            "-o",
-            "GlobalKnownHostsFile=/dev/null",
-            "-o",
-            f"ServerAliveInterval={tunnel.server_alive_interval_s}",
-            "-o",
-            f"ServerAliveCountMax={tunnel.server_alive_count_max}",
-            f"{destination.user}@{ssh_address}",
-        ]
-        self._clear_stale_component_units(self.robot_manager, "tunnel")
-        unit = self.robot_manager.start_argv("tunnel", command, restart=tunnel.restart)
-        self.components["tunnel"] = {"active": True, "unit": unit, "host": self.robot_host_name}
+        self._stop_tunnel()
+        relay = RobotForward(self.robot_runner, self.recipe.tunnel)
+        self._relay = relay
+        try:
+            relay.start()
+            self._check_stop()
+        except Exception as error:
+            relay.stop()
+            detail = relay.logs(5)["stdout"]
+            if isinstance(error, StopRequested) or not detail:
+                raise
+            raise RuntimeError(f"{error}：{detail}") from error
+        self.components["tunnel"] = {"active": True, "transport": "windows", "host": self.robot_host_name}
 
     def _wait_tunnel_health(self) -> None:
         tunnel = self.recipe.tunnel
@@ -2124,7 +1543,7 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
         command = list(configured.command)
         if configured.builtin == "ros2_standard":
             remote_script = f"{self.robot_manager.deployment_dir}/ros2_robot_client.py"
-            remote_config = f"{self.robot_manager.deployment_dir}/ros2_robot_client.json"
+            runner_path = f"{self.robot_manager.deployment_dir}/ros2_robot_client.json"
             source = Path(__file__).with_name("assets") / "ros2_robot_client.py"
             self.robot_manager.write_file(remote_script, source.read_bytes(), 0o700)
             client_config = json.loads(json.dumps(configured.config or {}))
@@ -2139,14 +1558,14 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
                 },
             )
             self.robot_manager.write_file(
-                remote_config,
+                runner_path,
                 (json.dumps(client_config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
                 0o600,
             )
-            command = ["python3", remote_script, "--config", remote_config]
+            command = ["python3", remote_script, "--config", runner_path]
         elif configured.builtin == "python_adapter":
             remote_script = f"{self.robot_manager.deployment_dir}/python_robot_client.py"
-            remote_config = f"{self.robot_manager.deployment_dir}/python_robot_client.json"
+            runner_path = f"{self.robot_manager.deployment_dir}/python_robot_client.json"
             status_path = f"{self.robot_manager.deployment_dir}/python_robot_client.status.json"
             preview_status_path = f"{self.robot_manager.deployment_dir}/python_robot_client.preview.json"
             runtime_control_path = f"{self.robot_manager.deployment_dir}/python_robot_client.control.json"
@@ -2189,12 +1608,12 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
             with self._lock:
                 self.live_preview = None
             self.robot_manager.write_file(
-                remote_config,
+                runner_path,
                 (json.dumps(client_config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
                 0o600,
             )
             python_executable = str(client_config.get("adapter", {}).get("python_executable", "python3"))
-            command = [python_executable, remote_script, "--config", remote_config]
+            command = [python_executable, remote_script, "--config", runner_path]
             if replay_payload is not None:
                 remote_replay = f"{self.robot_manager.deployment_dir}/hardware_replay.json"
                 self.robot_manager.write_file(
@@ -2452,20 +1871,20 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
         normalized_label = label.strip() if isinstance(label, str) and label.strip() else normalized_key
         return normalized_key, normalized_label
 
-    def _wait_service_active(self, manager: RemoteServiceManager, component: str, timeout: float) -> None:
+    def _wait_service_active(self, manager: RemoteServiceManager | LocalModelManager, component: str, timeout: float) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._check_stop()
             if manager.active(component):
                 return
             time.sleep(0.5)
-        raise TimeoutError(f"{component} systemd 服务未就绪")
+        raise TimeoutError(f"{component} 服务未就绪")
 
     def _wait_health(self, runner: CommandRunner, health: HealthCheck, ros: RosRuntime | None,
                      *, model_endpoint: bool = False) -> None:
         manager = self.model_manager if model_endpoint else None
-        if isinstance(manager, SSHModelManager):
-            manager.wait_ready(runner, health, self._check_stop)
+        if manager is not None and self.recipe.model.provider != "external":
+            manager.wait_ready(runner if runner is self.robot_runner else None, health, self._check_stop)
             return
         deadline = time.monotonic() + health.startup_timeout_s
         last_error = "health 尚未就绪"
@@ -2633,7 +2052,10 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 continue
             manager = self.model_manager if component == "model" else self.robot_manager
             relay = self._relay if component == "tunnel" else None
-            observed = relay.status() if relay is not None else manager.status(component)
+            if component == "tunnel":
+                observed = relay.status() if relay else {"probeOk": True, "ActiveState": "inactive"}
+            else:
+                observed = manager.status(component)
             with self._lock:
                 self.components[component]["status"] = {
                     "probeOk": bool(observed.get("probeOk")),
@@ -3034,7 +2456,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
 
             deployment_dir = self.robot_manager.deployment_dir
             remote_script = f"{deployment_dir}/python_robot_client.py"
-            remote_config = f"{deployment_dir}/python_robot_client.json"
+            runner_path = f"{deployment_dir}/python_robot_client.json"
             remote_pose = f"{deployment_dir}/recorded_pose_{pose_id}.json"
             self.robot_manager.write_file(
                 remote_pose,
@@ -3044,7 +2466,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
             client_config = self.recipe.robot.client.config or {}
             python_executable = str(client_config.get("adapter", {}).get("python_executable", "python3"))
             result = self._run_robot_environment(
-                [python_executable, remote_script, "--config", remote_config, "--move-pose", remote_pose],
+                [python_executable, remote_script, "--config", runner_path, "--move-pose", remote_pose],
                 setup=[*self.recipe.robot.ros.setup, *self.recipe.robot.client.setup],
                 environment={
                     **self._ros_environment(self.recipe.robot.ros),
@@ -3511,12 +2933,9 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
             self._stop_video_recording()
             active_components = [
                 component
-                for component in ("client", "ros", "tunnel")
+                for component in ("client", "ros")
                 if self.components.get(component, {}).get("active")
             ]
-            relay_active = self._relay is not None
-            if relay_active and "tunnel" in active_components:
-                active_components.remove("tunnel")
             if active_components:
                 stop_many = getattr(self.robot_manager, "stop_many", None)
                 if callable(stop_many):
@@ -3538,7 +2957,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                         except Exception as fallback_error:  # noqa: BLE001
                             errors.append(f"{component}: {fallback_error}")
                         self.components[component]["active"] = False
-            if relay_active:
+            if self.components["tunnel"].get("active"):
                 self._stop_tunnel()
                 self.components["tunnel"]["active"] = False
         except Exception as error:  # noqa: BLE001
@@ -3783,11 +3202,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 except Exception as error:  # noqa: BLE001
                     errors.append(str(error))
                 self.components[component]["active"] = False
-        if (
-            not preserve_model
-            and (self.recipe.runtime.stop_model_on_exit or isinstance(self.model_manager, SSHModelManager))
-            and self.components.get("model", {}).get("active")
-        ):
+        if not preserve_model and self.components.get("model", {}).get("active"):
             try:
                 self.model_manager.stop("model")
             except Exception as error:  # noqa: BLE001
@@ -3815,24 +3230,23 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
         if component not in self.COMPONENTS:
             raise ValueError(f"未知组件：{component}")
         manager = self.model_manager if component == "model" else self.robot_manager
-        if component == "tunnel" and self._uses_workbench_relay():
+        if component == "tunnel":
             relay = self._relay
             if relay is not None:
                 return relay.logs(lines)
-            return {"component": component, "unit": "workbench", "stdout": "", "stderr": "", "returnCode": 0}
+            return {"component": component, "unit": "robot-forward", "stdout": "", "stderr": "", "returnCode": 0}
         return manager.logs(component, lines)
 
     def _refresh_foreground_model_unlocked(self) -> None:
-        # Model-only sessions have no robot monitor. Polling the owned SSH
-        # process is local and does not create another connection.
+        # Model-only sessions have no robot monitor.
         if self.state != OrchestrationState.MODEL_READY:
             return
         manager = self.model_manager
-        if isinstance(manager, SSHModelManager) and not manager.active("model"):
+        if isinstance(manager, LocalModelManager) and manager.instance_id and not manager.active("model"):
             self.components["model"].update(active=False, status=manager.status("model"))
             manager.stop("model", ignore_errors=True)
             self.state = OrchestrationState.FAULT
-            self.last_error = "SSH 模型会话已断开，请检查模型日志后重新启动"
+            self.last_error = "本地模型进程已退出，请检查模型日志后重新启动"
             self._record("fault", reason=self.last_error)
 
     def _has_active_components_unlocked(self) -> bool:
@@ -3947,13 +3361,9 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
     def _infer_observations(self, observations: dict[str, Any]) -> dict[str, Any]:
         manager = self.model_manager
         instance = {}
-        if isinstance(manager, SSHModelManager):
+        if manager.instance_id and self.recipe.model.provider != "external":
             manager.check_running()
             instance["instanceId"] = manager.instance_id
-        bind = self.recipe.tunnel.remote_bind
-        if bind in {"0.0.0.0", "::", "[::]"}:
-            bind = "127.0.0.1"
-        endpoint = f"http://{bind}:{self.recipe.tunnel.remote_port}/infer"
         payload = json.dumps(
             {
                 "protocolVersion": 2,
@@ -3968,36 +3378,10 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        script = r"""
-import json, sys, urllib.error, urllib.request
-url = sys.argv[1]
-body = sys.stdin.buffer.read()
-request = urllib.request.Request(url, data=body, headers={'Content-Type':'application/json','Accept':'application/json'})
-try:
-    with urllib.request.urlopen(request, timeout=float(sys.argv[2])) as response:
-        payload = response.read(int(sys.argv[3]) + 1)
-        if len(payload) > int(sys.argv[3]): raise SystemExit('模型响应过大')
-        sys.stdout.buffer.write(payload)
-except urllib.error.HTTPError as error:
-    detail = error.read(4000).decode('utf-8', errors='replace')
-    raise SystemExit(f'模型 HTTP {error.code}: {detail}')
-""".strip()
-        timeout = OFFLINE_INFERENCE_TIMEOUT_S
-        result = require_remote_ok(
-            self.model_runner.run(
-                ["python3", "-c", script, endpoint, str(timeout), "10000000"],
-                input_data=payload,
-                timeout=timeout + 5,
-            ),
-            "离线模型推理",
+        response = manager.request(
+            self.recipe.tunnel.remote_port, "/infer", timeout=OFFLINE_INFERENCE_TIMEOUT_S, payload=payload,
         )
-        try:
-            response = json.loads(result.stdout)
-        except json.JSONDecodeError as error:
-            raise RuntimeError("模型返回了非法 JSON") from error
-        if not isinstance(response, dict):
-            raise RuntimeError("模型响应必须是对象")
-        if isinstance(manager, SSHModelManager):
+        if instance:
             manager.check_running()
             if response.get("instanceId") != instance["instanceId"]:
                 raise RuntimeError("离线推理响应来自其他模型实例")
@@ -4078,14 +3462,12 @@ class OrchestrationRegistry:
         """Reserve the workbench for a synthetic test, without exposing a robot session."""
         recipe = parse_recipe(raw)
         model = recipe.model
-        host = recipe.hosts[model.host]
         if (model.entrypoint != PROBE_ENTRYPOINT or model.checkpoint != "synthetic"
-                or host.service_manager != "ssh" or host.tunnel_via != "workbench"
                 or model.python_executable not in ("python3", "/usr/bin/python3")
                 or model.setup or model.environment or model.source_path or model.workdir
                 or model.load_kwargs or model.predict_kwargs or model.load_method != "load"
                 or model.predict_method != "predict"):
-            raise ValueError("请选择使用工作台中转的合成连接测试配置")
+            raise ValueError("请选择合成连接测试配置 probe.model.json")
         with self._lock:
             self._require_idle()
             self._probing = True
@@ -4137,11 +3519,9 @@ class OrchestrationRegistry:
         for item in items:
             if self._is_active(item):
                 try:
-                    # A container-only session has never contacted the robot.
-                    # Shutting down the workbench must not connect to it.
+                    # Shutting down a model-only session must not connect to the robot.
                     model_only = (
-                        isinstance(item.model_manager, SSHModelManager)
-                        and item._robot_home is None
+                        item._robot_home is None
                         and not any(status.get("active") for name, status in item.components.items() if name != "model")
                     )
                     item.stop(emergency=not model_only, wait_s=10)

@@ -1,4 +1,4 @@
-"""SSH pipe ownership tests. All command execution is simulated in memory."""
+"""Linux process ownership tests. All command execution is simulated in memory."""
 
 import io
 import json
@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from deploy.assets.model_runner import ModelRequestHandler
-from deploy.orchestrator import DeploymentOrchestration, OrchestrationRegistry, SSHModelManager
+from deploy.orchestrator import DeploymentOrchestration, OrchestrationRegistry, LocalModelManager
 from deploy.recipe import parse_recipe
 from deploy.transport import RemoteResult
 
@@ -22,45 +22,54 @@ class PipeRunner:
         self.commands = []
         self.process = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(b"model logs\n"))
         self.process.poll.return_value = None
-        self.process.wait.return_value = 0
+        self.process.wait.side_effect = self.exited
+
+    def exited(self, **kwargs):
+        self.process.poll.return_value = 0
+        return 0
 
     def run(self, args, *, input_data=None, **kwargs):
         self.commands.append(args)
         assert args[0] == "python3"
         if "platform.system()" in args[2]:
-            return RemoteResult(0, json.dumps({"system": self.system, "bash": "/bin/bash"}))
+            return RemoteResult(0, json.dumps({"system": self.system, "bash": "/bin/bash", "ssh": "/usr/bin/ssh", "user": __import__("getpass").getuser()}))
         if "Path.home" in args[2]:
             return RemoteResult(0, "/home/model")
         if "http.client" in args[2]:
             return RemoteResult(0, json.dumps({"instanceId": self.instance, "ready": True}))
-        if args[-3].endswith("/infer"):
-            self.request = json.loads(input_data)
-            return RemoteResult(0, json.dumps({"instanceId": self.instance, "action": {"values": [1]}}))
-        if input_data and args[3].endswith("/model_runner.json"):
-            self.instance = json.loads(input_data)["instance_id"]
         return RemoteResult(0)
 
-    def open_session(self, args):
-        assert args[:2] == ["python3", "-c"]
-        assert args[-1].endswith(f"/ssh-{self.instance}/model.sh")
-        return self.process
+    def local_request(self, port, path, *, timeout, payload=None):
+        if path == "/health":
+            return {"instanceId": self.instance, "ready": True}
+        assert path == "/infer"
+        self.request = json.loads(payload)
+        return {"instanceId": self.instance, "action": {"values": [1]}}
 
 
 @pytest.fixture
-def session(tmp_path):
+def session(tmp_path, monkeypatch):
+    from deploy.services import subprocess as process_module
     template = Path(__file__).resolve().parents[1] / "config/deployment/recipe.example.json"
     raw = json.loads(template.read_text(encoding="utf-8"))
-    raw["hosts"]["model"]["service_manager"] = "ssh"
-    raw["runtime"]["stop_model_on_exit"] = False
-    return DeploymentOrchestration(parse_recipe(raw), tmp_path, runner_factory=lambda *_: PipeRunner())
+    item = DeploymentOrchestration(parse_recipe(raw), tmp_path, runner_factory=lambda *_: PipeRunner())
+    def spawn(args, **kwargs):
+        directory = Path(args[-1]).parent
+        assert directory.stat().st_mode & 0o777 == 0o700
+        config = json.loads((directory / "model_runner.json").read_text())
+        item.model_runner.instance = config["instance_id"]
+        return item.model_runner.process
+    monkeypatch.setattr(process_module, "Popen", spawn)
+    monkeypatch.setattr(item.model_manager, "request", item.model_runner.local_request)
+    return item
 
 
-def test_ssh_model_starts_logs_and_stops_without_touching_robot(session):
+def test_linux_model_starts_logs_and_stops_without_touching_robot(session):
     session._precheck_model_only()
     session._start_model()
     session._wait_model_health()
     manager = session.model_manager
-    assert isinstance(manager, SSHModelManager)
+    assert isinstance(manager, LocalModelManager)
     assert manager.status("model")["ActiveState"] == "active"
     manager._reader.join(timeout=1)
     assert session.component_logs("model")["stdout"] == "model logs"
@@ -96,13 +105,13 @@ def test_unexpected_exit_fails_fast_and_reports_tail(session):
     assert session.model_runner.process.stdin.closed
 
 
-def test_unresponsive_session_only_closes_the_owned_ssh_client(session):
+def test_unresponsive_session_signals_only_owned_guardian(session):
     session._start_model()
     process = session.model_runner.process
     process.wait.side_effect = [subprocess.TimeoutExpired("fake session", 10), 1]
     with pytest.raises(RuntimeError, match="关闭超时"):
         session.model_manager.stop("model")
-    process.kill.assert_called_once_with()
+    process.terminate.assert_called_once_with()
     assert process.stdin.closed
 
 
@@ -144,6 +153,33 @@ def test_offline_inference_checks_instance_id(session):
     with pytest.raises(RuntimeError, match="其他模型实例"):
         session.infer_observations({})
     session.close_model()
+
+
+@pytest.mark.parametrize(("status", "data", "error"), [
+    (200, b'{"echo":"test"}', None),
+    (200, b"[]", "必须是对象"),
+    (200, b"invalid", "非法 JSON"),
+    (503, b"unavailable", "503"),
+])
+def test_local_model_request_uses_loopback_and_closes_connections(monkeypatch, status, data, error):
+    connection = Mock()
+    factory = Mock(return_value=connection)
+    monkeypatch.setattr("deploy.services.http.client.HTTPConnection", factory)
+    response = connection.getresponse.return_value
+    response.status = status
+    response.read.return_value = data
+
+    def infer():
+        return LocalModelManager.request(8000, "/infer", timeout=30, payload=b"{}")
+
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            infer()
+    else:
+        assert infer() == {"echo": "test"}
+    factory.assert_called_once_with("127.0.0.1", 8000, timeout=30)
+    connection.request.assert_called_once_with("POST", "/infer", b"{}", {"Content-Type": "application/json"})
+    connection.close.assert_called_once_with()
 
 
 def test_runner_checks_the_instance_before_prediction():

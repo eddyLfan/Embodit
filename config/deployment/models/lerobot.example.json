@@ -3,17 +3,6 @@
   "kind": "model",
   "config_id": "lerobot-checkpoint",
   "name": "LeRobot Checkpoint",
-  "host": {
-    "address": "192.0.2.10",
-    "port": 22,
-    "user": "model",
-    "auth": {
-      "type": "password_env",
-      "environment_variable": "MODEL_SSH_PASSWORD"
-    },
-    "host_key_policy": "accept-new",
-    "service_manager": "user"
-  },
   "model": {
     "workdir": "/path/to/Embodit",
     "environment": {},
@@ -22,8 +11,7 @@
     "python_executable": "/path/to/lerobot-env/bin/python",
     "load_kwargs": {},
     "predict_kwargs": {},
-    "startup_timeout_s": 300,
-    "restart": "on-failure"
+    "startup_timeout_s": 300
   },
   "endpoint": {"bind": "127.0.0.1", "port": 8000}
 }

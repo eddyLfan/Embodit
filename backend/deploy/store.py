@@ -100,11 +100,8 @@ class RecipeStore:
         auth = {
             name: {
                 "connection": host.connection,
-                "type": host.auth.type if host.auth else None,
-                "configured": bool(
-                    host.auth
-                    and (host.auth.identity_file or host.auth.password or host.auth.environment_variable)
-                ),
+                "type": host.auth.type if host.connection == "ssh" else None,
+                "configured": host.connection == "ssh",
             }
             for name, host in recipe.hosts.items()
         }
@@ -228,7 +225,8 @@ class DeploymentConfigStore:
             "kind": value.kind,
             "version": value.version,
             "host": (
-                "Embodit local · " if value.host.connection == "local" else ""
-            ) + f"{value.host.user}@{value.host.address}:{value.host.port}",
+                f"Linux · 127.0.0.1:{value.endpoint.port}" if value.kind == "model"
+                else f"Windows → {value.host.user}@127.0.0.1:{value.host.port}"
+            ),
             "valid": True,
         }

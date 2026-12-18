@@ -1,15 +1,11 @@
-"""Composable deployment configs and runtime recipe for real robots.
-
-Robot/model Config documents are independently reusable. By default the robot
-connects directly to the model. A workbench relay must be explicitly selected.
-"""
+"""Linux model service and a robot reached over a Windows SSH forward."""
 
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import math
 import os
+import pwd
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -52,75 +48,35 @@ class SshAuth(StrictModel):
         return None
 
 
-class RecipeHost(StrictModel):
-    connection: Literal["ssh", "local"] = "ssh"
-    address: str = Field(min_length=1)
-    port: int = Field(default=22, ge=1, le=65535)
-    # The robot may reach the model host over a different network from
-    # the management PC. These settings never change the manager's SSH target.
-    tunnel_via: Literal["robot", "workbench"] = "robot"
-    tunnel_address: str | None = Field(default=None, min_length=1)
-    tunnel_port: int | None = Field(default=None, ge=1, le=65535)
-    user: str = Field(min_length=1)
-    auth: SshAuth | None = None
+class RobotHost(StrictModel):
+    connection: Literal["ssh"] = "ssh"
+    address: Literal["127.0.0.1"] = "127.0.0.1"
+    port: int = Field(default=2222, ge=1, le=65535)
+    user: str = Field(min_length=1, pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*[$]?$")
+    auth: SshAuth
     connect_timeout_s: int = Field(default=8, ge=1, le=60)
     host_key_policy: Literal["strict", "accept-new", "openssh"] = "accept-new"
-    service_manager: Literal["system", "user", "ssh"] = "system"
+    service_manager: Literal["system", "user"] = "user"
 
-    @model_validator(mode="after")
-    def validate_target(self) -> "RecipeHost":
-        if self.tunnel_via == "workbench":
-            self.require_relay_access()
-        if self.tunnel_address and (
-            self.tunnel_address.startswith("-") or any(c.isspace() or c in "@,/" for c in self.tunnel_address)
-        ):
-            raise ValueError("tunnel_address 需要填写单个模型服务器 IP 或主机名")
-        if self.service_manager == "ssh" and self.connection != "ssh":
-            raise ValueError("service_manager=ssh 需要 connection=ssh 的 Linux 模型主机")
-        if self.connection == "ssh" and self.auth is None:
-            raise ValueError("SSH 主机必须配置 auth")
-        if self.connection == "local" and self.auth is not None:
-            raise ValueError("本地主机由 Embodit 直接执行，不能配置 SSH auth")
-        for label, value in (("address", self.address), ("user", self.user)):
-            local_account = self.connection == "local" and label == "user" and os.name == "nt"
-            if not value.strip() or value.startswith("-") or any(
-                char.isspace() and not (local_account and char == " ") for char in value
-            ):
-                raise ValueError(f"主机 {label} 非法")
-        if "@" in self.user:
-            raise ValueError("主机 user 不能包含 @")
-        return self
+    @field_validator("connection", mode="before")
+    @classmethod
+    def require_ssh(cls, value):
+        if value != "ssh":
+            raise ValueError("本体必须通过 Windows 转发的 SSH 端口连接")
+        return value
 
-    def require_systemd(self) -> None:
-        if self.tunnel_via == "workbench":
-            raise ValueError("tunnel_via=workbench 仅可设置在模型主机上")
-        if self.service_manager == "ssh":
-            raise ValueError("service_manager=ssh 仅可用于模型主机，本体必须使用 systemd")
 
-    def require_relay_access(self) -> None:
-        if self.connection != "ssh" or self.auth is None or self.auth.type != "key":
-            raise ValueError("tunnel_via=workbench 要求两端均配置 connection=ssh 和 auth.type=key")
-        if self.tunnel_address is not None or self.tunnel_port is not None:
-            raise ValueError("tunnel_via=workbench 不能与 tunnel_address 或 tunnel_port 混用")
+class ModelHost(StrictModel):
+    connection: Literal["local"]
+    address: Literal["127.0.0.1"] = "127.0.0.1"
+    service_manager: Literal["process"] = "process"
 
-    def ssh_endpoint(self) -> tuple[str, int]:
-        # Compare literal addresses and DNS spellings without network lookups.
-        address = self.address.casefold().rstrip(".")
-        try:
-            address = str(ipaddress.ip_address(address.strip("[]")))
-        except ValueError:
-            pass
-        return address, self.port
+    @property
+    def user(self) -> str:
+        return pwd.getpwuid(os.geteuid()).pw_name
 
-    def validate_model_manager(self, model: ModelService, bind: str) -> None:
-        if self.tunnel_via == "workbench" and bind != "127.0.0.1":
-            raise ValueError("tunnel_via=workbench 的模型端点 remote_bind 必须为 127.0.0.1")
-        if self.service_manager != "ssh":
-            return
-        if model.provider == "external":
-            raise ValueError("service_manager=ssh 不支持 external 模型")
-        if bind != "127.0.0.1":
-            raise ValueError("service_manager=ssh 的模型端点必须绑定 127.0.0.1")
+
+RecipeHost = RobotHost | ModelHost
 
 
 class CommandSpec(StrictModel):
@@ -138,7 +94,6 @@ class CommandSpec(StrictModel):
             raise ValueError("command 至少需要一个参数")
         if any(not item or "\x00" in item for item in self.command):
             raise ValueError("command 不允许空参数或 NUL")
-        # Managed services run on Linux even when the workbench runs on Windows.
         if self.workdir is not None and not PurePosixPath(self.workdir).is_absolute():
             raise ValueError("workdir 必须使用目标主机绝对路径")
         if any(not PurePosixPath(path).is_absolute() for path in self.setup):
@@ -188,6 +143,7 @@ class ModelService(ManagedService):
     already deployed inference service.
     """
 
+    restart: Literal["no"] = "no"
     provider: Literal["external", "python", "openpi", "lerobot", "starvla"] = "external"
     entrypoint: str | None = Field(
         default=None,
@@ -447,18 +403,22 @@ class RobotClientService(ManagedService):
         return self
 
 
-class TunnelSpec(StrictModel):
-    source_host: str
-    destination_host: str
-    local_bind: str = "127.0.0.1"
+class RobotTunnelConfig(StrictModel):
+    """Robot-side half of the managed model tunnel."""
+
+    local_bind: Literal["127.0.0.1"] = "127.0.0.1"
     local_port: int = Field(ge=1, le=65535)
-    remote_bind: str = "127.0.0.1"
-    remote_port: int = Field(ge=1, le=65535)
     server_alive_interval_s: int = Field(default=10, ge=1, le=300)
     server_alive_count_max: int = Field(default=3, ge=1, le=20)
-    restart: Literal["on-failure", "always"] = "always"
     health_path: str = "/health"
     startup_timeout_s: PositiveFloat = 30
+
+
+class TunnelSpec(RobotTunnelConfig):
+    source_host: str
+    destination_host: str
+    remote_bind: Literal["127.0.0.1"] = "127.0.0.1"
+    remote_port: int = Field(ge=1, le=65535)
 
 
 class RosRuntime(StrictModel):
@@ -558,7 +518,7 @@ class RobotDeployment(StrictModel):
 class RuntimePolicy(StrictModel):
     default_mode: Literal["dry_run", "live"] = "dry_run"
     auto_rollback: bool = True
-    stop_model_on_exit: bool = True
+    stop_model_on_exit: Literal[True] = True
     power_off_on_exit: bool = False
     monitor_interval_s: float = Field(default=2, gt=0, le=60)
     component_failure_threshold: int = Field(default=3, ge=1, le=20)
@@ -588,22 +548,10 @@ class RobotBody(StrictModel):
         return self
 
 
-class RobotTunnelConfig(StrictModel):
-    """Robot-side half of the managed model tunnel."""
-
-    local_bind: str = "127.0.0.1"
-    local_port: int = Field(ge=1, le=65535)
-    server_alive_interval_s: int = Field(default=10, ge=1, le=300)
-    server_alive_count_max: int = Field(default=3, ge=1, le=20)
-    restart: Literal["on-failure", "always"] = "always"
-    health_path: str = "/health"
-    startup_timeout_s: PositiveFloat = 30
-
-
 class ModelEndpoint(StrictModel):
     """Model-side endpoint consumed by a robot tunnel."""
 
-    bind: str = "127.0.0.1"
+    bind: Literal["127.0.0.1"] = "127.0.0.1"
     port: int = Field(ge=1, le=65535)
 
 
@@ -618,15 +566,10 @@ class RobotConfig(StrictModel):
     kind: Literal["robot"] = "robot"
     config_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
     name: str = Field(min_length=1)
-    host: RecipeHost
+    host: RobotHost
     robot: RobotBody
     tunnel: RobotTunnelConfig
     runtime: RuntimePolicy = Field(default_factory=RuntimePolicy)
-
-    @model_validator(mode="after")
-    def validate_robot_host(self) -> "RobotConfig":
-        self.host.require_systemd()
-        return self
 
 
 class ModelConfig(StrictModel):
@@ -640,7 +583,7 @@ class ModelConfig(StrictModel):
     kind: Literal["model"] = "model"
     config_id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")
     name: str = Field(min_length=1)
-    host: RecipeHost
+    host: ModelHost
     model: ModelService
     endpoint: ModelEndpoint
 
@@ -650,7 +593,6 @@ class ModelConfig(StrictModel):
         # host or the canonical alias only, then normalize during composition.
         if self.model.host not in {None, "model"}:
             raise ValueError("模型配置中的 model.host 必须为空或为 model")
-        self.host.validate_model_manager(self.model, self.endpoint.bind)
         return self
 
 
@@ -680,18 +622,15 @@ class DeploymentRecipe(StrictModel):
         missing = [f"{field}={host}" for field, host in references.items() if host not in self.hosts]
         if missing:
             raise ValueError("引用了未定义主机：" + ", ".join(missing))
-        for name, host in self.hosts.items():
-            if name != model_host or name == self.robot.host:
-                host.require_systemd()
-        model_target = self.hosts[model_host]
-        model_target.validate_model_manager(self.model, self.tunnel.remote_bind)
-        if model_target.tunnel_via == "workbench":
-            robot_target = self.hosts[self.robot.host]
-            robot_target.require_relay_access()
-            if robot_target.ssh_endpoint() == model_target.ssh_endpoint():
-                raise ValueError("tunnel_via=workbench 要求本体与模型使用不同的 SSH 地址或端口")
-            if self.tunnel.local_bind != "127.0.0.1":
-                raise ValueError("tunnel_via=workbench 的本体端点 local_bind 必须为 127.0.0.1")
+        if len(self.hosts) != 2 or self.robot.host == model_host:
+            raise ValueError("Recipe 只允许一个本体和一个本地模型")
+        robot_host = self.hosts[self.robot.host]
+        if not isinstance(robot_host, RobotHost):
+            raise ValueError("本体必须通过 Windows 转发的 SSH 端口连接")
+        if not isinstance(self.hosts[model_host], ModelHost):
+            raise ValueError("模型必须在 Linux 工作台本机运行")
+        if robot_host.port == self.tunnel.remote_port:
+            raise ValueError("本体 SSH 转发端口与 Linux 模型端口冲突")
         if self.tunnel.source_host != self.robot.host:
             raise ValueError("tunnel.source_host 必须与 robot.host 相同")
         if self.tunnel.destination_host != model_host:
