@@ -485,6 +485,8 @@ class RobotAdapter:
 | `baseline_observation` | Adapter 观测中作为首步基准的 key |
 | `minimum` / `maximum` | 与 `width` 等长的逐维绝对限位 |
 | `max_step` | 与 `width` 等长的逐步变化限位 |
+| `initial_max_step` | 可选的逐维首步限位，各项必须为正，默认使用 `max_step`。异步模式逐维取两者中的较小值。 |
+| `max_step_policy` | 默认 `enforce` 拒绝跳变。`warn` 记录跳变告警，其他检查通过后允许执行对应的模型动作窗口。 |
 | `numerical_tolerance` | 边界浮点容差，标量或逐维数组；不是放宽限位 |
 
 `minimum < maximum`，`max_step > 0`，所有数值必须有限。限位必须来自设备资料和受控实测。
@@ -502,7 +504,11 @@ class RobotAdapter:
 | `asynchronous.request_after_steps` | `1..action_steps-1` 或 `auto` |
 | `asynchronous.latency_margin_ms` | 自动预取延迟余量，默认 `30` |
 
-异步模式在当前动作块执行期间请求下一块；切换前会基于最新实测状态重新校验限位。迟到的推理不会触发追赶式突发下发。
+Dry Run 和 Live 都对完整预测检查形状和有限值，再对执行窗口检查绝对限位和跳变。首个窗口以观测状态为基准。异步 Live 丢弃过期帧后，以下发的最后一帧为基准检查下一窗口。出现跳变告警时，界面显示首条告警。
+
+回位和回放始终执行跳变检查。下发前，客户端会预检到目标位姿或回放起点的整段插值轨迹，优先采用适配器报告的限位。位姿文件变化时列表自动刷新。导入期间若文件暂时无法解析，界面会保留上次有效列表，待文件可读后再开放位姿操作。
+
+[Astribot S1 示例](../../config/deployment/assets/astribot-s1/README.md)中的 SDK 以 250 Hz 重复提交最新目标，模型动作按 30 Hz 执行。启用 OpenPI 夹爪归零时，`astribot_gripper_zero_tolerance` 可设为 (0, 2] 个百分点，默认 1。进入 Live 前，先用模拟适配器验证首步拒绝和回位插值，再在 Dry Run 核对实测状态、限位与选中的执行窗口。
 
 ### 7.5 页面观测 `config.telemetry`
 

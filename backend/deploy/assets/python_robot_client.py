@@ -471,7 +471,10 @@ def resolve_action_constraints(
     return effective, metadata
 
 
-def validate_action(values: Any, config: dict[str, Any], baseline: Any) -> list[list[float]]:
+def validate_action(
+    values: Any, config: dict[str, Any], baseline: Any,
+    *, step_warnings: list[str] | None = None,
+) -> list[list[float]]:
     normalized = normalize_action(values, config)
     width = int(config["width"])
     minimum = config["minimum"]
@@ -514,13 +517,89 @@ def validate_action(values: Any, config: dict[str, Any], baseline: Any) -> list[
             row[index] = value
             step_limit = float(initial_max_step[index] if row_index == 0 else max_step[index])
             if abs(value - previous[index]) > step_limit + numerical_tolerance:
-                raise ActionSafetyError(
+                message = (
                     f"动作第 {row_index + 1} 帧第 {index + 1} 维从 {previous[index]:g} "
                     f"变化到 {value:g}，超过 "
                     f"{'initial_max_step' if row_index == 0 else 'max_step'}={step_limit:g}"
                 )
+                if step_warnings is None:
+                    raise ActionSafetyError(message)
+                # Bound status size; continue checking every value for hard failures.
+                if len(step_warnings) < 8:
+                    step_warnings.append(message)
         previous = row
     return normalized
+
+
+def validate_model_action(
+    values: Any,
+    config: dict[str, Any],
+    baseline: Any,
+    step_warnings: list[str],
+) -> list[list[float]]:
+    """Only model evaluation may opt into logging joint jumps without rejection.
+
+    Pose return and replay keep using strict validate_action checks.
+    """
+    policy = config.get("max_step_policy", "enforce")
+    if policy not in ("enforce", "warn"):
+        raise ValueError("action.max_step_policy 必须是 enforce 或 warn")
+    return validate_action(
+        values, config, baseline,
+        step_warnings=step_warnings if policy == "warn" else None,
+    )
+
+
+def plan_pose_transition(
+    action: dict[str, Any],
+    current: list[float],
+    target: list[float],
+    duration_s: float,
+    rate_hz: float,
+) -> list[list[float]]:
+    """Validate a destination and its entire interpolated path before sending it.
+
+    A destination is not a one-frame command. Check its absolute limits against
+    itself, then check the actual transition against the measured start state.
+    """
+    target_check = {**action, "horizon": 1}
+    normalized_target = validate_action([target], target_check, target)[0]
+    limits = [
+        min(float(step), float(initial))
+        for step, initial in zip(action["max_step"], action.get("initial_max_step", action["max_step"]))
+    ]
+    required_steps = max(
+        1,
+        math.ceil(duration_s * rate_hz),
+        max(
+            math.ceil(abs(finish - start) / limit)
+            for start, finish, limit in zip(current, normalized_target, limits)
+        ),
+    )
+    rows = [
+        [
+            start + (finish - start) * index / required_steps
+            for start, finish in zip(current, normalized_target)
+        ]
+        for index in range(1, required_steps + 1)
+    ]
+    # Preserve the exact destination, including a gripper clamped within tolerance.
+    rows[-1] = list(normalized_target)
+    transition_check = {**action, "horizon": required_steps, "initial_max_step": limits}
+    return validate_action(rows, transition_check, current)
+
+
+def runtime_safety_config(action: dict[str, Any], steps: int, mode: str) -> dict[str, Any]:
+    """Use identical first-step bounds in Dry Run and the selected Live scheduler."""
+    result = {**action, "horizon": steps}
+    if mode == "asynchronous":
+        # A chunk may start after a skipped prefix. Never loosen continuity for
+        # the first chunk or for Dry Run; retain stricter explicit initial limits.
+        initial = action.get("initial_max_step", action["max_step"])
+        if len(initial) != len(action["max_step"]):
+            raise ValueError("initial_max_step 维度错误")
+        result["initial_max_step"] = [min(a, b) for a, b in zip(initial, action["max_step"])]
+    return result
 
 
 def resolve_action_scheduler(
@@ -530,7 +609,7 @@ def resolve_action_scheduler(
     inference_latency_ms: float | None = None,
     rate_hz: float | None = None,
 ) -> dict[str, Any]:
-    """Resolve the Live action scheduler without coupling it to a robot vendor."""
+    """Resolve the execution window used by Dry Run and Live."""
     mode = str(control.get("inference_mode", "synchronous"))
     if mode not in {"synchronous", "asynchronous"}:
         raise ValueError("control.inference_mode 必须是 synchronous 或 asynchronous")
@@ -638,6 +717,26 @@ def resolve_runtime_action_scheduler(
     return runtime
 
 
+def infer_action_chunk(
+    model: "ModelClient",
+    observations: dict[str, Any],
+    config: dict[str, Any],
+    observation_latency_ms: float,
+) -> tuple[list[list[float]], float, dict[str, Any]]:
+    """Capture the full prediction and its input before selecting an execution window."""
+    values, latency_ms = model.infer(observations)
+    actions = normalize_action(values, config["action"])
+    pipeline = {
+        "observationMs": observation_latency_ms,
+        **model.last_metrics,
+        "endToEndMs": observation_latency_ms
+        + float(model.last_metrics.get("requestSerializationMs") or 0)
+        + latency_ms,
+    }
+    snapshot = model_io_snapshot(observations, actions, latency_ms, config, pipeline)
+    return actions, latency_ms, snapshot
+
+
 def start_async_inference(
     model: "ModelClient",
     observations: dict[str, Any],
@@ -650,22 +749,16 @@ def start_async_inference(
 
     def infer() -> None:
         try:
-            values, latency_ms = model.infer(observations)
-            actions = normalize_action(values, config["action"])
-            pipeline = {
-                "observationMs": observation_latency_ms,
-                **model.last_metrics,
-                "endToEndMs": observation_latency_ms
-                + float(model.last_metrics.get("requestSerializationMs") or 0)
-                + latency_ms,
-            }
+            actions, latency_ms, model_io = infer_action_chunk(
+                model, observations, config, observation_latency_ms
+            )
             result.update(
                 {
                     "actions": actions,
                     "latencyMs": latency_ms,
                     "observations": observations,
                     "observationLatencyMs": observation_latency_ms,
-                    "modelIo": model_io_snapshot(observations, actions, latency_ms, config, pipeline),
+                    "modelIo": model_io,
                 }
             )
         except Exception as error:  # noqa: BLE001
@@ -846,6 +939,57 @@ def hold_action_chunk(config: dict[str, Any], baseline: Any) -> list[list[float]
     return [list(row) for _ in range(horizon)]
 
 
+class ModelActionWindow:
+    """Select and validate each candidate window, tracking consecutive rejections."""
+
+    def __init__(self, action: dict[str, Any], control: dict[str, Any]):
+        self.action = action
+        self.control = control
+        self.rejections = 0
+        self.error: str | None = None
+        self.warnings: list[str] = []
+
+    def prepare(
+        self,
+        prediction: list[list[float]],
+        baseline: Any,
+        latency_ms: float,
+        *,
+        skipped_steps: int = 0,
+    ) -> tuple[list[list[float]], dict[str, Any]]:
+        scheduler = resolve_runtime_action_scheduler(
+            self.control,
+            int(self.action["horizon"]),
+            available_steps=len(prediction),
+            skipped_steps=skipped_steps,
+            inference_latency_ms=latency_ms,
+            rate_hz=float(self.control.get("rate_hz", 10)),
+        )
+        window = prediction[: scheduler["actionSteps"]]
+        limits = runtime_safety_config(self.action, len(window), scheduler["mode"])
+        self.warnings = []
+        try:
+            actions = validate_model_action(window, limits, baseline, self.warnings)
+        except ActionSafetyError as error:
+            # Hold only this window. A later valid prediction can resume execution.
+            self.error = str(error)
+            self.rejections += 1
+            actions = hold_action_chunk(limits, baseline)
+        else:
+            self.error = None
+            self.rejections = 0
+        return actions, scheduler
+
+    def status_fields(self) -> dict[str, Any]:
+        return {
+            "safetyPassed": self.error is None,
+            "safetyError": self.error,
+            "safetyRejections": self.rejections,
+            "stepCheckMode": self.action.get("max_step_policy", "enforce"),
+            "stepWarnings": list(self.warnings),
+        }
+
+
 def run(config: dict[str, Any]) -> None:
     mode = os.environ.get("EMBODIT_DEPLOYMENT_MODE", "dry_run")
     if mode not in {"observe", "dry_run", "live"}:
@@ -905,33 +1049,26 @@ def run(config: dict[str, Any]) -> None:
             raise TypeError("Robot Adapter observe() 必须返回对象")
         return mapped_observations(result, config.get("observation_map"))
 
+    def model_observations(values: dict[str, Any]) -> dict[str, Any]:
+        mapped = mapped_observations(values, config.get("observation_map"))
+        active_prompt = refresh_prompt()
+        if active_prompt:
+            mapped["prompt"] = active_prompt
+        return mapped
+
     try:
-        if mode == "observe":
-            adapter = resolve_adapter(config["adapter"])
-            observation_starter = getattr(adapter, "start_observation", None)
-            if callable(observation_starter):
-                observation_starter()
-            observations, observation_latency_ms = observe(adapter)
-        elif mode == "dry_run":
-            if dry_run_source == "synthetic":
-                observations = expand_synthetic(config["dry_run_observations"])
-            elif dry_run_source == "adapter":
-                adapter = resolve_adapter(config["adapter"])
-                observation_starter = getattr(adapter, "start_observation", None)
-                if callable(observation_starter):
-                    observation_starter()
-                observations, observation_latency_ms = observe(adapter)
-            else:
-                raise ValueError("dry_run_observation_source 必须是 synthetic 或 adapter")
+        if mode == "dry_run" and dry_run_source == "synthetic":
+            observations = expand_synthetic(config["dry_run_observations"])
         else:
+            if mode == "dry_run" and dry_run_source != "adapter":
+                raise ValueError("dry_run_observation_source 必须是 synthetic 或 adapter")
             adapter = resolve_adapter(config["adapter"])
-            starter = getattr(adapter, "start", None)
+            starter = getattr(adapter, "start" if mode == "live" else "start_observation", None)
             if callable(starter):
                 starter()
             observations, observation_latency_ms = observe(adapter)
         if not isinstance(observations, dict):
             raise TypeError("Robot Adapter observe() 必须返回对象")
-        observations = mapped_observations(observations, config.get("observation_map"))
         if adapter is not None and config.get("preview_status_path"):
             preview_publisher = LivePreviewPublisher(
                 str(config["preview_status_path"]),
@@ -940,6 +1077,8 @@ def run(config: dict[str, Any]) -> None:
             )
             preview_publisher.start()
         if mode == "observe":
+            # Validate the configured mapping before reporting readiness.
+            mapped_observations(observations, config.get("observation_map"))
             status.write(
                 "ready",
                 mode=mode,
@@ -954,20 +1093,11 @@ def run(config: dict[str, Any]) -> None:
             config["action"], adapter, timeout_s=watchdog_timeout_s
         )
         config = {**config, "action": effective_action}
-        active_prompt = refresh_prompt()
-        if active_prompt:
-            observations["prompt"] = active_prompt
+        observations = model_observations(observations)
         baseline_key = str(config["action"]["baseline_observation"])
-        values, latency_ms = model.infer(observations)
-        actions = normalize_action(values, config["action"])
-        pipeline = {
-            "observationMs": observation_latency_ms,
-            **model.last_metrics,
-            "endToEndMs": observation_latency_ms
-            + float(model.last_metrics.get("requestSerializationMs") or 0)
-            + latency_ms,
-        }
-        model_io = model_io_snapshot(observations, actions, latency_ms, config, pipeline)
+        actions, latency_ms, model_io = infer_action_chunk(
+            model, observations, config, observation_latency_ms
+        )
         status.remember_model_io(model_io)
         telemetry_rate_hz = float(
             control.get("dry_run_rate_hz", control.get("rate_hz", 10))
@@ -976,33 +1106,9 @@ def run(config: dict[str, Any]) -> None:
         )
         trajectory = TrajectoryHistory(config, telemetry_rate_hz)
         trajectory.record_inference(model_io)
-        scheduler = (
-            resolve_runtime_action_scheduler(
-                control,
-                int(config["action"]["horizon"]),
-                available_steps=min(
-                    len(actions), int(control.get("action_steps", len(actions)))
-                ),
-                inference_latency_ms=latency_ms,
-                rate_hz=float(control.get("rate_hz", 10)),
-            )
-            if mode == "live"
-            else None
-        )
-        if scheduler is not None:
-            actions = actions[: int(scheduler["actionSteps"])]
-        safety_rejections = 0
-        last_safety_error = None
-        safety_error = None
-        safety_config = dict(config["action"])
-        safety_config["horizon"] = len(actions)
-        try:
-            actions = validate_action(actions, safety_config, observations.get(baseline_key))
-        except ActionSafetyError as error:
-            safety_error = str(error)
-            last_safety_error = safety_error
-            safety_rejections = 1
-            actions = hold_action_chunk(safety_config, observations.get(baseline_key))
+
+        action_window = ModelActionWindow(effective_action, control)
+        actions, scheduler = action_window.prepare(actions, observations.get(baseline_key), latency_ms)
         status.write(
             "ready",
             mode=mode,
@@ -1010,9 +1116,7 @@ def run(config: dict[str, Any]) -> None:
             actionShape=[len(actions), len(actions[0])],
             inferenceLatencyMs=latency_ms,
             scheduler=scheduler,
-            safetyPassed=safety_error is None,
-            safetyError=last_safety_error,
-            safetyRejections=safety_rejections,
+            **action_window.status_fields(),
             actionConstraints=action_constraints,
             modelIo=model_io,
             trajectoryHistory=trajectory.snapshot(),
@@ -1032,50 +1136,25 @@ def run(config: dict[str, Any]) -> None:
             while not stopping["value"]:
                 started = time.monotonic()
                 observations, observation_latency_ms = observe(adapter)
-                observations = mapped_observations(observations, config.get("observation_map"))
-                active_prompt = refresh_prompt()
-                if active_prompt:
-                    observations["prompt"] = active_prompt
-                values, latency_ms = model.infer(observations)
-                actions = normalize_action(values, config["action"])
-                pipeline = {
-                    "observationMs": observation_latency_ms,
-                    **model.last_metrics,
-                    "endToEndMs": observation_latency_ms
-                    + float(model.last_metrics.get("requestSerializationMs") or 0)
-                    + latency_ms,
-                }
-                model_io = model_io_snapshot(observations, actions, latency_ms, config, pipeline)
+                observations = model_observations(observations)
+                actions, latency_ms, model_io = infer_action_chunk(
+                    model, observations, config, observation_latency_ms
+                )
                 status.remember_model_io(model_io)
                 trajectory.record_inference(model_io)
-                safety_error = None
-                try:
-                    actions = validate_action(
-                        actions, config["action"], observations.get(baseline_key)
-                    )
-                except ActionSafetyError as error:
-                    # Dry Run is a continuous read-only evaluator. An unsafe model
-                    # sample must block Live promotion, but it must not tear down
-                    # the observation/inference stream or the resident model.
-                    safety_error = str(error)
-                    last_safety_error = safety_error
-                    safety_rejections += 1
-                else:
-                    # A complete safe chunk clears the current rejection streak.
-                    # Later unsafe chunks still block Live immediately.
-                    safety_rejections = 0
-                    last_safety_error = None
+                actions, scheduler = action_window.prepare(
+                    actions, observations.get(baseline_key), latency_ms
+                )
                 samples += 1
                 status.write(
                     "ready",
                     mode=mode,
                     hardwareActive=False,
                     samples=samples,
+                    scheduler=scheduler,
                     actionShape=[len(actions), len(actions[0])],
                     inferenceLatencyMs=latency_ms,
-                    safetyPassed=safety_error is None,
-                    safetyError=last_safety_error,
-                    safetyRejections=safety_rejections,
+                    **action_window.status_fields(),
                     modelIo=model_io,
                     trajectoryHistory=trajectory.snapshot(),
                 )
@@ -1090,14 +1169,11 @@ def run(config: dict[str, Any]) -> None:
         maximum_steps = int(configured_maximum_steps) if configured_maximum_steps is not None else None
         if rate_hz <= 0 or (maximum_steps is not None and maximum_steps <= 0):
             raise ValueError("control.rate_hz 必须大于 0，max_episode_steps 配置时必须大于 0")
-        assert scheduler is not None
         period = 1.0 / rate_hz
         steps = 0
-        action_steps = int(scheduler["actionSteps"])
         configured_action_steps = int(control.get("action_steps", config["action"]["horizon"]))
         inference_mode = str(scheduler["mode"])
         request_after_steps = scheduler.get("requestAfterSteps")
-        actions = actions[:action_steps]
         next_action_at = time.monotonic()
         last_applied_action: list[float] | None = None
         apply_latencies_ms: list[float] = []
@@ -1113,7 +1189,7 @@ def run(config: dict[str, Any]) -> None:
                 remaining = next_action_at - time.monotonic()
                 if remaining > 0:
                     time.sleep(remaining)
-                if inference_mode == "asynchronous" and pending is not None and pending[0].is_set():
+                if stopping["value"] or (pending is not None and pending[0].is_set()):
                     break
                 applied_at = time.monotonic()
                 schedule_lags_ms.append(max(0.0, (applied_at - next_action_at) * 1000))
@@ -1135,12 +1211,7 @@ def run(config: dict[str, Any]) -> None:
                     and (maximum_steps is None or steps < maximum_steps)
                 ):
                     next_observations, next_observation_latency_ms = observe(adapter)
-                    next_observations = mapped_observations(
-                        next_observations, config.get("observation_map")
-                    )
-                    active_prompt = refresh_prompt()
-                    if active_prompt:
-                        next_observations["prompt"] = active_prompt
+                    next_observations = model_observations(next_observations)
                     pending = start_async_inference(
                         model, next_observations, config, next_observation_latency_ms
                     )
@@ -1165,7 +1236,6 @@ def run(config: dict[str, Any]) -> None:
                     raise inference["error"]
                 inference_wait_ms = (time.perf_counter() - wait_started) * 1000
                 observations = inference["observations"]
-                observation_latency_ms = float(inference["observationLatencyMs"])
                 next_actions = inference["actions"]
                 latency_ms = float(inference["latencyMs"])
                 model_io = inference["modelIo"]
@@ -1181,68 +1251,27 @@ def run(config: dict[str, Any]) -> None:
                 next_action_at = max(next_action_at, time.monotonic())
             else:
                 observations, observation_latency_ms = observe(adapter)
-                observations = mapped_observations(observations, config.get("observation_map"))
-                active_prompt = refresh_prompt()
-                if active_prompt:
-                    observations["prompt"] = active_prompt
-                values, latency_ms = model.infer(observations)
-                next_actions = normalize_action(values, config["action"])
-                pipeline = {
-                    "observationMs": observation_latency_ms,
-                    **model.last_metrics,
-                    "endToEndMs": observation_latency_ms
-                    + float(model.last_metrics.get("requestSerializationMs") or 0)
-                    + latency_ms,
-                }
-                model_io = model_io_snapshot(observations, next_actions, latency_ms, config, pipeline)
+                observations = model_observations(observations)
+                next_actions, latency_ms, model_io = infer_action_chunk(
+                    model, observations, config, observation_latency_ms
+                )
                 # Synchronous inference intentionally pauses action output. Resume
                 # from a fresh clock instead of catching up with an unsafe burst.
                 next_action_at = time.monotonic()
                 inference_wait_ms = latency_ms + observation_latency_ms
                 skipped_prefix_steps = 0
 
-            if inference_mode == "synchronous":
-                next_actions = next_actions[:configured_action_steps]
-
-            safety_error = None
             safety_baseline = observations.get(baseline_key)
-            safety_config = dict(config["action"])
-            safety_config["horizon"] = len(next_actions)
             if inference_mode == "asynchronous":
                 if last_applied_action is None:
                     raise RuntimeError("异步动作连续性检查缺少最后已执行动作")
                 safety_baseline = last_applied_action
-                safety_config["initial_max_step"] = list(safety_config["max_step"])
-            try:
-                next_actions = validate_action(
-                    next_actions, safety_config, safety_baseline
-                )
-            except ActionSafetyError as error:
-                # Reject only this chunk and hold the latest measured model state.
-                # The resident Client/model stay alive so a later valid inference
-                # can resume without a deployment restart.
-                safety_error = str(error)
-                last_safety_error = safety_error
-                safety_rejections += 1
-                next_actions = hold_action_chunk(
-                    safety_config, safety_baseline
-                )
-            else:
-                safety_rejections = 0
-                last_safety_error = None
             status.remember_model_io(model_io)
             trajectory.record_inference(model_io)
-            actions = next_actions
-            scheduler = resolve_runtime_action_scheduler(
-                control,
-                int(config["action"]["horizon"]),
-                available_steps=len(actions),
-                skipped_steps=skipped_prefix_steps,
-                inference_latency_ms=latency_ms,
-                rate_hz=rate_hz,
+            actions, scheduler = action_window.prepare(
+                next_actions, safety_baseline, latency_ms, skipped_steps=skipped_prefix_steps
             )
-            action_steps = int(scheduler["actionSteps"])
-            actions = actions[:action_steps]
+            action_steps = len(actions)
             request_after_steps = scheduler.get("requestAfterSteps")
             runtime_timing = {
                 "targetRateHz": rate_hz,
@@ -1258,12 +1287,10 @@ def run(config: dict[str, Any]) -> None:
                 mode=mode,
                 hardwareActive=True,
                 steps=steps,
-                actionShape=[len(next_actions), len(next_actions[0])],
+                actionShape=[len(actions), len(actions[0])],
                 inferenceLatencyMs=latency_ms,
                 scheduler=scheduler,
-                safetyPassed=safety_error is None,
-                safetyError=last_safety_error,
-                safetyRejections=safety_rejections,
+                **action_window.status_fields(),
                 modelIo=model_io,
                 runtimeTiming=runtime_timing,
                 trajectoryHistory=trajectory.snapshot(),
@@ -1273,9 +1300,7 @@ def run(config: dict[str, Any]) -> None:
             mode=mode,
             hardwareActive=True,
             steps=steps,
-            safetyPassed=last_safety_error is None,
-            safetyError=last_safety_error,
-            safetyRejections=safety_rejections,
+            **action_window.status_fields(),
             scheduler=scheduler,
             runtimeTiming={
                 "targetRateHz": rate_hz,
@@ -1377,38 +1402,11 @@ def replay_actions(config: dict[str, Any], replay: dict[str, Any]) -> dict[str, 
             for step in effective_action["max_step"]
         ]
         actions = validate_action(actions, replay_check, actions[0])
-        target_check = dict(effective_action)
-        target_check["horizon"] = 1
-        target_check["max_step"] = [
-            max(float(step), float(high) - float(low))
-            for step, low, high in zip(
-                effective_action["max_step"],
-                effective_action["minimum"],
-                effective_action["maximum"],
-            )
-        ]
-        start_target = validate_action([actions[0]], target_check, current)[0]
-        max_step = [float(value) for value in effective_action["max_step"]]
-        transition_steps = max(
-            1,
-            math.ceil(move_duration_s * rate_hz),
-            max(
-                math.ceil(abs(target - actual) / step)
-                for target, actual, step in zip(start_target, current, max_step)
-            ),
+        transition_rows = plan_pose_transition(
+            effective_action, current, actions[0], move_duration_s, rate_hz
         )
-        transition_check = dict(effective_action)
-        transition_check["horizon"] = transition_steps
-        transition_rows = [
-            [
-                actual + (target - actual) * index / transition_steps
-                for actual, target in zip(current, start_target)
-            ]
-            for index in range(1, transition_steps + 1)
-        ]
-        transition_rows = validate_action(
-            transition_rows, transition_check, current
-        )
+        start_target = transition_rows[-1]
+        transition_steps = len(transition_rows)
         transition_next_at = time.monotonic()
         transition_index = 0
         status.write(
@@ -1664,37 +1662,17 @@ def move_to_pose(config: dict[str, Any], pose: dict[str, Any]) -> dict[str, Any]
             raise ValueError("当前模型关节状态不是正确维度的有限数值数组")
         current = [float(item) for item in current]
 
-        target_check = dict(action_config)
-        target_check["horizon"] = 1
-        target_check["max_step"] = [
-            max(float(step), float(high) - float(low))
-            for step, low, high in zip(
-                action_config["max_step"], action_config["minimum"], action_config["maximum"]
-            )
-        ]
-        normalized_target = validate_action([target], target_check, current)[0]
-        max_step = [float(item) for item in action_config["max_step"]]
-        required_steps = max(
-            1,
-            max(
-                math.ceil(abs(target_value - current_value) / step)
-                for target_value, current_value, step in zip(normalized_target, current, max_step)
-            ),
-            math.ceil(duration_s * rate_hz),
+        action_config, _constraints = resolve_action_constraints(
+            action_config, adapter, timeout_s=watchdog_timeout_s
         )
-        step_config = dict(action_config)
-        step_config["horizon"] = 1
-        previous = current
+        transition_rows = plan_pose_transition(
+            action_config, current, target, duration_s, rate_hz
+        )
+        normalized_target = transition_rows[-1]
+        required_steps = len(transition_rows)
         deadline = time.monotonic()
-        for index in range(1, required_steps + 1):
-            alpha = index / required_steps
-            row = [
-                start + (finish - start) * alpha
-                for start, finish in zip(current, normalized_target)
-            ]
-            row = validate_action([row], step_config, previous)[0]
+        for row in transition_rows:
             call_with_timeout(adapter.apply_action, watchdog_timeout_s, "apply_action()", row)
-            previous = row
             deadline += 1.0 / rate_hz
             remaining = deadline - time.monotonic()
             if remaining > 0:

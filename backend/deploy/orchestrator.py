@@ -303,6 +303,7 @@ class DeploymentOrchestration:
         self.recorded_poses: list[dict[str, Any]] = []
         self.pose_path = (pose_path or (self.root / "poses.json")).resolve()
         self._pose_store_warning: str | None = None
+        self._pose_file_signature: tuple[int, int, int] | None = None
         self.recording_root = (recording_root or (self.root / "recordings")).resolve()
         self._recording: DeploymentVideoRecorder | None = None
         self._recording_segment = 0
@@ -332,7 +333,7 @@ class DeploymentOrchestration:
             "error": None,
         }
         self._lock = threading.RLock()
-        self._load_recorded_poses()
+        self._refresh_recorded_poses_unlocked()
         self._stop_requested = threading.Event()
         self._monitor_stop = threading.Event()
         self._maintenance = threading.Event()
@@ -2054,6 +2055,8 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                         "safetyPassed",
                         "safetyError",
                         "safetyRejections",
+                        "stepCheckMode",
+                        "stepWarnings",
                         "updatedMonotonicNs",
                         "totalFrames",
                         "framesApplied",
@@ -2092,6 +2095,8 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                     "passed": value["safetyPassed"],
                     "error": value.get("safetyError"),
                     "rejections": int(value.get("safetyRejections") or 0),
+                    "stepCheckMode": value.get("stepCheckMode", "enforce"),
+                    "stepWarnings": value.get("stepWarnings") or [],
                     "updatedMonotonicNs": value.get("updatedMonotonicNs"),
                 }
 
@@ -2587,8 +2592,6 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
 
     def _load_recorded_poses(self) -> None:
         """Load robot-scoped poses without allowing a broken file to block deployment."""
-        if not self.pose_path.exists():
-            return
         try:
             payload = json.loads(self.pose_path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict) or payload.get("version") != 1:
@@ -2640,6 +2643,33 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
             self.recorded_poses = []
             self._pose_store_warning = str(error)
+
+    def _refresh_recorded_poses_unlocked(self, *, require_current: bool = False) -> None:
+        """Observe externally imported poses without rebuilding a deployment."""
+        try:
+            stat = self.pose_path.stat()
+        except FileNotFoundError:
+            if self._pose_file_signature is not None:
+                self.recorded_poses = []
+                self._pose_file_signature = None
+            self._pose_store_warning = None
+            return
+        except OSError as error:
+            self._pose_store_warning = str(error)
+        else:
+            signature = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            if signature == self._pose_file_signature and not self._pose_store_warning:
+                return
+            previous = self.recorded_poses
+            self._pose_store_warning = None
+            self._load_recorded_poses()
+            if self._pose_store_warning is None:
+                self._pose_file_signature = signature
+                return
+            # Keep the last valid list for display during a partial import.
+            self.recorded_poses = previous
+        if require_current:
+            raise ValueError(f"位姿文件读取失败：{self._pose_store_warning}")
 
     def _persist_recorded_poses_unlocked(self) -> None:
         """Atomically persist the complete pose list while holding ``self._lock``."""
@@ -2698,6 +2728,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 "units": list(state.get("units") or []),
                 "createdNs": time.time_ns(),
             }
+            self._refresh_recorded_poses_unlocked(require_current=True)
             previous = list(self.recorded_poses)
             self.recorded_poses.append(pose)
             del self.recorded_poses[:-50]
@@ -2716,6 +2747,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
 
     def delete_pose(self, pose_id: str) -> dict[str, Any]:
         with self._lock:
+            self._refresh_recorded_poses_unlocked(require_current=True)
             previous = list(self.recorded_poses)
             before = len(previous)
             self.recorded_poses = [pose for pose in self.recorded_poses if pose["poseId"] != pose_id]
@@ -2745,6 +2777,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 or not self.components.get("client", {}).get("active")
             ):
                 raise ValueError("只有本体观测与执行链路可用时才能一键回位")
+            self._refresh_recorded_poses_unlocked(require_current=True)
             pose = next((item for item in self.recorded_poses if item["poseId"] == pose_id), None)
             if pose is None:
                 raise ValueError("记录位姿不存在")
@@ -3565,6 +3598,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
         trajectory_max_points: int | None = 360,
     ) -> dict[str, Any]:
         with self._lock:
+            self._refresh_recorded_poses_unlocked()
             recording = self._recording.snapshot() if self._recording is not None else self._recording_status
             model_io = json.loads(json.dumps(self.model_io)) if self.model_io is not None else None
             if not include_model_images and isinstance(model_io, dict):

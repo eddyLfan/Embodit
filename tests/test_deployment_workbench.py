@@ -130,3 +130,57 @@ def test_direct_preflight_does_not_require_ssh_tools(tmp_path):
     connections = [item for item in result["checks"] if item["code"].endswith("connectivity")]
     assert len(connections) == 2
     assert all(item["status"] == "pass" for item in connections)
+
+
+def test_imported_poses_refresh_without_recreating_session(tmp_path, monkeypatch):
+    s = session(tmp_path)
+    pose = {
+        "poseId": "imported",
+        "name": "imported",
+        "values": [0.0] * 6,
+        "names": [],
+        "units": [],
+        "createdNs": 1,
+    }
+    s.pose_path.write_text(json.dumps({"version": 1, "poses": [pose]}))
+    assert s.snapshot()["recordedPoses"] == [pose]
+    # Unchanged files are not reparsed on every UI polling request.
+    with monkeypatch.context() as patch:
+        patch.setattr(s, "_load_recorded_poses", lambda: pytest.fail("unnecessary reload"))
+        assert s.snapshot()["recordedPoses"] == [pose]
+    s.pose_path.write_text("{")
+    assert s.snapshot()["recordedPoses"] == [pose]
+    with pytest.raises(ValueError, match="位姿文件读取失败"):
+        s.delete_pose("imported")
+    assert s.pose_path.read_text() == "{"
+    second = dict(pose, poseId="second", name="second")
+    s.pose_path.write_text(json.dumps({"version": 1, "poses": [pose, second]}))
+    # A delete arriving before the next UI poll must preserve the new import.
+    assert s.delete_pose("imported")["recordedPoses"] == [second]
+    assert json.loads(s.pose_path.read_text())["poses"] == [second]
+    s.pose_path.unlink()
+    assert s.snapshot()["recordedPoses"] == []
+
+
+def test_step_warning_visible_and_does_not_block_but_hard_failure_does(tmp_path):
+    s = session(tmp_path)
+    s.state = OrchestrationState.DRY_RUN
+    s.mode = "dry_run"
+    payload = {
+        "mode": "dry_run",
+        "safetyPassed": True,
+        "safetyRejections": 0,
+        "stepCheckMode": "warn",
+        "stepWarnings": ["joint jump"],
+        "safetyError": None,
+    }
+    s._ingest_python_adapter_status(json.dumps(payload))
+    snap = s.snapshot()
+    assert snap["dryRunSafety"]["stepCheckMode"] == "warn"
+    assert snap["dryRunSafety"]["stepWarnings"] == ["joint jump"]
+    assert snap["clientRuntime"]["stepWarnings"] == ["joint jump"]
+    assert s.arm_challenge()["phrase"].startswith("LIVE ")
+    payload.update(safetyPassed=False, safetyRejections=1, safetyError="absolute limit")
+    s._ingest_python_adapter_status(json.dumps(payload))
+    with pytest.raises(ValueError):
+        s.arm_challenge()

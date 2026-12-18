@@ -254,7 +254,9 @@ class RobotClientService(ManagedService):
             horizon = action.get("horizon", 1)
             if not isinstance(horizon, int) or isinstance(horizon, bool) or horizon <= 0:
                 raise ValueError("python_adapter Client action.horizon 必须是正整数")
-            for name in ("minimum", "maximum", "max_step"):
+            for name in ("minimum", "maximum", "max_step", "initial_max_step"):
+                if name == "initial_max_step" and name not in action:
+                    continue
                 values = action.get(name)
                 if not isinstance(values, list) or len(values) != width:
                     raise ValueError(f"python_adapter Client action.{name} 维度必须等于 width")
@@ -267,8 +269,11 @@ class RobotClientService(ManagedService):
                     raise ValueError(f"python_adapter Client action.{name} 必须是有限数值数组")
             if any(low >= high for low, high in zip(action["minimum"], action["maximum"])):
                 raise ValueError("python_adapter Client action.minimum 必须逐维小于 maximum")
-            if any(step <= 0 for step in action["max_step"]):
-                raise ValueError("python_adapter Client action.max_step 必须逐维大于 0")
+            for name in ("max_step", "initial_max_step"):
+                if any(step <= 0 for step in action.get(name, [])):
+                    raise ValueError(f"python_adapter Client action.{name} 必须逐维大于 0")
+            if action.get("max_step_policy", "enforce") not in ("enforce", "warn"):
+                raise ValueError("python_adapter Client action.max_step_policy 必须是 enforce 或 warn")
             numerical_tolerance = action.get("numerical_tolerance", 1e-6)
             tolerances = (
                 numerical_tolerance

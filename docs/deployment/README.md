@@ -449,6 +449,8 @@ Synthetic Dry Run does not import the vendor adapter. Adapter-backed Dry Run cal
 | `action.baseline_observation` | Observation key for first-step comparison |
 | `action.minimum/maximum` | Per-dimension absolute limits |
 | `action.max_step` | Per-dimension change limits |
+| `action.initial_max_step` | Optional positive first-step limits, defaulting to `max_step`. Asynchronous control uses the stricter of the two per channel. |
+| `action.max_step_policy` | `enforce` (default) rejects jumps. `warn` reports them and allows the model window to execute if all other checks pass. |
 | `action.numerical_tolerance` | Scalar or per-dimension floating tolerance, not extra range |
 
 All arrays must match `width`; values must be finite; `minimum < maximum`; `max_step > 0`.
@@ -465,7 +467,11 @@ All arrays must match `width`; values must be finite; `minimum < maximum`; `max_
 | `control.asynchronous.request_after_steps` | `1..action_steps-1` or `auto` |
 | `control.asynchronous.latency_margin_ms` | Auto-prefetch margin; default `30` |
 
-Asynchronous output is revalidated against the latest measured state before switching chunks. Late inference never causes burst catch-up commands.
+Dry Run and Live check the shape and finiteness of the full prediction, then apply absolute and step limits to the execution window. The first window starts from the observed state. Asynchronous Live drops stale rows and compares the next window with the last command sent. The UI shows the first step warning when one occurs.
+
+Pose return and replay always enforce step limits. Before sending commands, the client checks the interpolated path to the target or replay start against the adapter's reported limits when available. The pose list reloads when its file changes. During an incomplete import the UI can show the last valid list, but pose operations require a readable file.
+
+For the [Astribot S1 example](../../config/deployment/assets/astribot-s1/README.md), the SDK submits the latest target at 250 Hz while the action timeline runs at 30 Hz. The OpenPI gripper correction, when enabled, accepts `astribot_gripper_zero_tolerance` in (0, 2] percentage points, default 1. Before Live, use a mock adapter to verify first-step rejection and pose interpolation, then check the measured state, limits and selected action window in Dry Run.
 
 ### 7.5 Telemetry
 

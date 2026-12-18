@@ -464,6 +464,8 @@ def test_latest_dry_run_safety_rejection_blocks_live_challenge(tmp_path: Path) -
         "passed": True,
         "error": "action exceeds limit",
         "rejections": 1,
+        "stepCheckMode": "enforce",
+        "stepWarnings": [],
         "updatedMonotonicNs": 123,
     }
     with pytest.raises(ValueError, match="action exceeds limit"):
@@ -2537,3 +2539,22 @@ def test_web_workspace_keeps_deployment_config_read_only() -> None:
     assert 'id="deploymentLogFilter"' in html
     assert "snapshot?.state === 'dry_run'" in javascript
     assert "/api/deploy/sessions" not in javascript
+
+
+@pytest.mark.parametrize("policy", ["enforce", "warn", "ignore", None, True])
+def test_model_step_policy_config_is_explicit(policy):
+    raw = python_adapter_recipe()
+    raw["robot"]["client"]["config"]["action"]["max_step_policy"] = policy
+    if policy in ("enforce", "warn"):
+        assert parse_recipe(raw).robot.client.config["action"]["max_step_policy"] == policy
+    else:
+        with pytest.raises(ValueError, match="max_step_policy"):
+            parse_recipe(raw)
+
+
+@pytest.mark.parametrize("limit", [[0.1], [0.0] * 6, [float("nan")] * 6])
+def test_invalid_initial_step_limits_fail_before_startup(limit):
+    raw = python_adapter_recipe()
+    raw["robot"]["client"]["config"]["action"]["initial_max_step"] = limit
+    with pytest.raises(ValueError, match="initial_max_step"):
+        parse_recipe(raw)

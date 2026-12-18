@@ -2602,7 +2602,12 @@
       : t('deployModelActionOutput');
     const pipeline = output.pipeline || {};
     const currentSafety = clientRuntime?.mode === 'live'
-      ? { passed: clientRuntime.safetyPassed, error: clientRuntime.safetyError }
+      ? {
+          passed: clientRuntime.safetyPassed,
+          error: clientRuntime.safetyError,
+          stepCheckMode: clientRuntime.stepCheckMode,
+          stepWarnings: clientRuntime.stepWarnings,
+        }
       : dryRunSafety;
     const timingParts = [
       Number.isFinite(pipeline.serverInferenceMs) ? `${t('deployModelCompute')} ${pipeline.serverInferenceMs.toFixed(1)} ms` : '',
@@ -2612,6 +2617,10 @@
       Number.isFinite(Number(pipeline.requestSerializationMs)) ? `${t('deployEncoding')} ${Number(pipeline.requestSerializationMs).toFixed(1)} ms` : '',
       Number.isFinite(Number(runtimeTiming?.scheduleLagMeanMs)) ? `${t('deployScheduleJitter')} ${Number(runtimeTiming.scheduleLagMeanMs).toFixed(1)} ms` : '',
     ].filter(Boolean);
+    if (currentSafety?.stepCheckMode === 'warn') {
+      timingParts.push(t('deployStepCheckWarn'));
+      if (currentSafety.stepWarnings?.length) timingParts.push(currentSafety.stepWarnings[0]);
+    }
     const detailedLatency = `${latencyText}${timingParts.length ? ` · ${timingParts.join(' · ')}` : ''}`;
     $('#deploymentOutputMeta').textContent = currentSafety?.passed === false
       ? `${detailedLatency} · ${t('deployActionValidationFailed')}: ${currentSafety.error || ''}`

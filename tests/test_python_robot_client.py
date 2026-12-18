@@ -248,7 +248,9 @@ def test_action_validation_supports_per_dimension_tolerance() -> None:
         validate_action([[0.0, 0.0, -0.24], [0.0, 0.0, 0.0]], config, [0.0, 0.0, 0.0])
 
 
-def test_recorded_pose_uses_generic_adapter_and_respects_step_limits(tmp_path) -> None:
+@pytest.mark.parametrize("initial_step", [None, 0.2, 0.05])
+def test_recorded_pose_uses_generic_adapter_and_respects_step_limits(tmp_path, initial_step, monkeypatch) -> None:
+    monkeypatch.delitem(sys.modules, "pose_adapter", raising=False)
     module_path = tmp_path / "pose_adapter.py"
     module_path.write_text(
         "APPLIED = []\n"
@@ -269,9 +271,12 @@ def test_recorded_pose_uses_generic_adapter_and_respects_step_limits(tmp_path) -
         "control": {"rate_hz": 20, "watchdog_timeout_s": 1},
     }
     config["action"]["numerical_tolerance"] = [1e-6, 1e-6, 0.5]
+    if initial_step is not None:
+        config["action"]["initial_max_step"] = [initial_step, initial_step, 20.0]
     result = move_to_pose(config, {"values": [0.5, -0.3, -0.2], "duration_s": 0.1})
     module = sys.modules["pose_adapter"]
     assert result["values"] == [0.5, -0.3, 0.0]
+    assert abs(module.APPLIED[0][0]) <= (initial_step or 0.2) + 1e-9
     assert len(module.APPLIED) >= 3
     assert module.APPLIED[-1] == [0.5, -0.3, 0.0]
     assert all(
@@ -281,7 +286,9 @@ def test_recorded_pose_uses_generic_adapter_and_respects_step_limits(tmp_path) -
     )
 
 
-def test_hardware_replay_uses_generic_adapter_and_recorded_fps(tmp_path) -> None:
+@pytest.mark.parametrize("initial_step", [None, 0.2, 0.05])
+def test_hardware_replay_uses_generic_adapter_and_recorded_fps(tmp_path, initial_step, monkeypatch) -> None:
+    monkeypatch.delitem(sys.modules, "replay_adapter", raising=False)
     module_path = tmp_path / "replay_adapter.py"
     module_path.write_text(
         "APPLIED = []\n"
@@ -303,7 +310,9 @@ def test_hardware_replay_uses_generic_adapter_and_recorded_fps(tmp_path) -> None
         "control": {"rate_hz": 20, "watchdog_timeout_s": 1},
         "status_path": str(status_path),
     }
-    actions = [[0.1, -0.1, 10.0], [0.3, -0.3, 30.0]]
+    if initial_step is not None:
+        config["action"]["initial_max_step"] = [initial_step, initial_step, 20.0]
+    actions = [[0.7, -0.7, 10.0], [0.9, -0.9, 30.0]]
 
     result = replay_actions(
         config,
@@ -315,6 +324,7 @@ def test_hardware_replay_uses_generic_adapter_and_recorded_fps(tmp_path) -> None
     assert result["status"] == "finished"
     assert result["framesApplied"] == 2
     assert module.APPLIED[-2:] == actions
+    assert abs(module.APPLIED[0][0]) <= (initial_step or 0.2) + 1e-9
     assert status["status"] == "finished"
     assert status["framesApplied"] == 2
 
@@ -1283,3 +1293,304 @@ def test_replay_refuses_to_continue_when_start_feedback_is_stuck(tmp_path):
     with pytest.raises(RuntimeError, match="回位未达到"):
         replay_actions(config, {"actions": [[.1,0.,0.],[.2,0.,0.]], "fps": 30, "move_to_start_duration_s": .01})
     assert all(row[0] <= .1 for row in sys.modules["stuck_replay"].APPLIED)
+
+
+def run_client_for_status(config):
+    """Run a fake deployment without leaking its signal handlers into other tests."""
+    original = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        python_robot_client.run(config)
+    finally:
+        for sig, handler in original.items():
+            signal.signal(sig, handler)
+    return json.loads(Path(config["status_path"]).read_text())
+
+
+@pytest.mark.parametrize("mode", ["dry_run", "live"])
+@pytest.mark.parametrize("policy", ["enforce", "warn"])
+@pytest.mark.parametrize(
+    "values,passed",
+    [([[0.65], [0.65], [0.65]], False), ([[0], [0], [9]], True), ([[1.5], [1.5], [1.5]], False)],
+)
+def test_dry_run_and_live_share_initial_window_rules(
+    tmp_path, monkeypatch, mode, policy, values, passed
+):
+    class Adapter:
+        def start(self):
+            pass
+
+        def start_observation(self):
+            pass
+
+        def observe(self):
+            return {"state": [0.0]}
+
+        def apply_action(self, row):
+            raise AssertionError("Test must not apply actions")
+
+        def stop(self):
+            pass
+
+        def stop_observation(self):
+            pass
+
+    class Model:
+        last_metrics = {}
+
+        def infer(self, obs):
+            # Stop after validating the first prediction; no action loop runs.
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return values, 1.0
+
+    monkeypatch.setenv("EMBODIT_DEPLOYMENT_MODE", mode)
+    monkeypatch.setattr(python_robot_client, "resolve_adapter", lambda _: Adapter())
+    monkeypatch.setattr(python_robot_client, "ModelClient", lambda _: Model())
+    cfg = {
+        "status_path": str(tmp_path / "status.json"),
+        "adapter": {},
+        "model": {},
+        "dry_run_observation_source": "adapter",
+        "action": {
+            "width": 1,
+            "horizon": 3,
+            "baseline_observation": "state",
+            "minimum": [-1],
+            "maximum": [1],
+            "max_step": [0.56],
+            "initial_max_step": [2.8],
+        },
+        "control": {"inference_mode": "asynchronous", "rate_hz": 30, "action_steps": 2},
+    }
+    cfg["action"]["max_step_policy"] = policy
+    is_jump = values[0][0] == 0.65
+    passed = passed or (policy == "warn" and is_jump)
+    status = run_client_for_status(cfg)
+    assert status["safetyPassed"] == passed
+    assert len(status["modelIo"]["output"]["action"]["chunk"]) == 3
+    assert status["stepCheckMode"] == policy
+    if is_jump and policy == "warn":
+        assert status["safetyRejections"] == 0 and status["stepWarnings"]
+    if not passed:
+        assert ("initial_max_step=0.56" if is_jump else "绝对限位") in status["safetyError"]
+
+
+def test_runtime_safety_preserves_stricter_initial_limit():
+    config = {"horizon": 50, "max_step": [0.56], "initial_max_step": [0.1]}
+    result = python_robot_client.runtime_safety_config(config, 10, "asynchronous")
+    assert result["initial_max_step"] == [0.1]
+    assert result["horizon"] == 10 and config["horizon"] == 50
+
+
+def test_repeated_dry_run_applies_live_first_step_limit(tmp_path, monkeypatch):
+    class Adapter:
+        def start_observation(self):
+            pass
+
+        def observe(self):
+            return {"state": [0.0]}
+
+        def stop_observation(self):
+            pass
+
+        def apply_action(self, row):
+            raise AssertionError("Dry Run applied an action")
+
+    class Model:
+        last_metrics = {}
+        calls = 0
+
+        def infer(self, obs):
+            self.calls += 1
+            if self.calls == 1:
+                return [[0.0], [0.0]], 1.0
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return [[0.65], [0.65]], 1.0
+
+    monkeypatch.setenv("EMBODIT_DEPLOYMENT_MODE", "dry_run")
+    monkeypatch.setattr(python_robot_client, "resolve_adapter", lambda _: Adapter())
+    monkeypatch.setattr(python_robot_client, "ModelClient", lambda _: Model())
+    cfg = {
+        "status_path": str(tmp_path / "status.json"),
+        "adapter": {},
+        "model": {},
+        "dry_run_observation_source": "adapter",
+        "action": {
+            "width": 1,
+            "horizon": 2,
+            "baseline_observation": "state",
+            "minimum": [-1],
+            "maximum": [1],
+            "max_step": [0.56],
+            "initial_max_step": [2.8],
+        },
+        "control": {"rate_hz": 100, "inference_mode": "asynchronous", "action_steps": 2},
+    }
+    status = run_client_for_status(cfg)
+    assert status["samples"] == 2 and not status["safetyPassed"]
+    assert "initial_max_step=0.56" in status["safetyError"]
+
+
+@pytest.mark.parametrize("target", [[0.5, 3.0, 0.0], [0.5, 0.0, float("nan")]])
+def test_pose_invalid_target_sends_no_commands(monkeypatch, target):
+    class Adapter:
+        applied = []
+
+        def observe(self):
+            return {"state": [0.0, 0.0, 0.0]}
+
+        def apply_action(self, row):
+            self.applied.append(row)
+
+    adapter = Adapter()
+    monkeypatch.setattr(python_robot_client, "resolve_adapter", lambda _config: adapter)
+    config = {"adapter": {}, "action": action_config(), "control": {"rate_hz": 30}}
+    with pytest.raises(ValueError):
+        move_to_pose(config, {"values": target})
+    assert adapter.applied == []
+
+
+def test_pose_uses_robot_limits_and_prevalidates_full_path(monkeypatch):
+    class Adapter:
+        applied = []
+
+        def get_action_limits(self):
+            return {"minimum": [-1.0, -1.0, 0.0], "maximum": [1.0, 1.0, 100.0]}
+
+        def observe(self):
+            return {"state": [0.0, 0.0, 0.0]}
+
+        def apply_action(self, row):
+            self.applied.append(row)
+
+    adapter = Adapter()
+    monkeypatch.setattr(python_robot_client, "resolve_adapter", lambda _config: adapter)
+    config = {"adapter": {}, "action": action_config(), "control": {"rate_hz": 30}}
+    with pytest.raises(ValueError, match="绝对限位"):
+        move_to_pose(config, {"values": [1.5, 0.0, 0.0]})
+    assert adapter.applied == []
+    adapter.observe = lambda: {"state": [0.0, 1.5, 0.0]}
+    with pytest.raises(ValueError, match="绝对限位"):
+        move_to_pose(config, {"values": [0.5, 0.0, 0.0]})
+    assert adapter.applied == []
+
+
+def test_pose_transition_respects_limits_without_changing_model_checks():
+    config = {
+        "width": 1,
+        "horizon": 1,
+        "minimum": [-1.4],
+        "maximum": [1.4],
+        "max_step": [0.56],
+        "initial_max_step": [0.56],
+    }
+    current, target = [0.12], [-0.54]
+    with pytest.raises(ValueError, match="initial_max_step"):
+        validate_action([target], config, current)
+    rows = python_robot_client.plan_pose_transition(config, current, target, 3.0, 30.0)
+    assert len(rows) == 90
+    assert rows[-1] == target
+    assert max(abs(b[0] - a[0]) for a, b in zip([current, *rows], rows)) <= 0.66 / len(rows) + 1e-9
+    with pytest.raises(ValueError, match="initial_max_step"):
+        validate_action([target], config, current)
+
+
+@pytest.mark.parametrize("mode", ["synchronous", "asynchronous"])
+@pytest.mark.parametrize("policy", ["enforce", "warn"])
+def test_live_later_chunk_step_policy_with_fake_robot(tmp_path, monkeypatch, mode, policy):
+    class Adapter:
+        applied = []
+
+        def start(self):
+            pass
+
+        def observe(self):
+            return {"state": [0.0]}
+
+        def apply_action(self, row):
+            self.applied.append(list(row))
+
+        def stop(self):
+            pass
+
+    adapter = Adapter()
+    updates = []
+
+    class Writer(python_robot_client.StatusWriter):
+        def write(self, status, **fields):
+            updates.append(dict(fields))
+            return super().write(status, **fields)
+
+    monkeypatch.setattr(python_robot_client, "StatusWriter", Writer)
+
+    class Model:
+        last_metrics = {}
+        calls = 0
+
+        def infer(self, obs):
+            self.calls += 1
+            return [[0.0 if self.calls == 1 else 0.65]] * 5, 0.1
+
+    monkeypatch.setenv("EMBODIT_DEPLOYMENT_MODE", "live")
+    monkeypatch.setattr(python_robot_client, "resolve_adapter", lambda _: adapter)
+    monkeypatch.setattr(python_robot_client, "ModelClient", lambda _: Model())
+    config = {
+        "status_path": str(tmp_path / "status.json"),
+        "adapter": {},
+        "model": {},
+        "action": {
+            "width": 1,
+            "horizon": 5,
+            "baseline_observation": "state",
+            "minimum": [-1],
+            "maximum": [1],
+            "max_step": [0.56],
+            "initial_max_step": [0.56],
+            "max_step_policy": policy,
+        },
+        "control": {
+            "rate_hz": 100,
+            "action_steps": 2,
+            "asynchronous": {"request_after_steps": 1},
+            "inference_mode": mode,
+            "max_episode_steps": 4,
+        },
+    }
+    status = run_client_for_status(config)
+    assert len(adapter.applied) == 4 and adapter.applied[0] == [0.0]
+    assert adapter.applied[-1] == [0.65 if policy == "warn" else 0.0]
+    assert all(row in [[0.0], [0.65]] for row in adapter.applied)
+    assert status["safetyPassed"] == (policy == "warn")
+    assert any(update.get("stepWarnings") for update in updates) == (policy == "warn")
+
+
+def test_warn_policy_still_checks_every_absolute_limit_and_finite_value():
+    cfg = {**action_config(), "max_step_policy": "warn"}
+    warnings = []
+    values = [[0.8, 0.0, 0.0], [-0.8, 0.0, 0.0]]
+    assert (
+        python_robot_client.validate_model_action(values, cfg, [0.0, 0.0, 0.0], warnings) == values
+    )
+    assert len(warnings) == 2
+    for rows in (
+        [[0.8, 0.0, 0.0], [0.8, 3.0, 0.0]],
+        [[0.8, 0.0, 0.0], [float("nan"), 0.0, 0.0]],
+        [[0.0, 0.0]],
+    ):
+        with pytest.raises(ValueError):
+            python_robot_client.validate_model_action(rows, cfg, [0.0, 0.0, 0.0], [])
+    # A model policy cannot disable strict direct/replay/pose validation.
+    with pytest.raises(ValueError, match="initial_max_step"):
+        validate_action(values, cfg, [0.0, 0.0, 0.0])
+    rows = python_robot_client.plan_pose_transition(cfg, [0.0, 0.0, 0.0], [0.8, 0.0, 0.0], 0.01, 30)
+    assert len(rows) == 4
+    assert rows[0][0] == 0.2
+
+
+def test_invalid_step_policy_fails_closed():
+    with pytest.raises(ValueError, match="max_step_policy"):
+        python_robot_client.validate_model_action(
+            [[0.0, 0.0, 0.0]],
+            {**action_config(), "horizon": 1, "max_step_policy": "ignore"},
+            [0.0, 0.0, 0.0],
+            [],
+        )
