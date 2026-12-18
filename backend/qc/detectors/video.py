@@ -12,7 +12,7 @@ from datasets.frames import episode_frame_source
 from qc.intervals import mask_to_intervals, union_duration
 from qc.schema import DetectorOutcome, Finding
 
-from .base import EpisodeContext, as_matrix
+from .base import EpisodeContext, ScanCancelled, as_matrix
 
 
 class VideoDetector:
@@ -169,6 +169,8 @@ class VideoDetector:
                 if shake_enabled and sample_index % shake_step == 0:
                     sampled_grays.append(resize_gray(gray, int(shake.get("resizeWidth", 320))))
                 sample_index += 1
+        except ScanCancelled:
+            raise
         except Exception as error:  # noqa: BLE001
             decode_error = f"{type(error).__name__}: {error}"
 

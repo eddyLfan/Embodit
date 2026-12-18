@@ -17,6 +17,7 @@ if str(BACKEND_ROOT) not in sys.path:
 import settings
 from deploy.orchestrator import DeploymentOrchestration, OrchestrationState
 from deploy.recipe import ModelConfig, RobotConfig, compose_recipe, load_deployment_config, load_recipe, redact_recipe
+from deploy.store import save_private_json
 
 
 def print_json(value: object) -> None:
@@ -87,8 +88,7 @@ def main() -> None:
             if args.output:
                 output = Path(args.output).expanduser().resolve()
                 output.parent.mkdir(parents=True, exist_ok=True)
-                output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                output.chmod(0o600)
+                save_private_json(output, payload)
                 print_json({"written": str(output), "deploymentId": recipe.deployment_id})
             else:
                 print_json(payload)

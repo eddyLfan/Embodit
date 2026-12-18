@@ -2,7 +2,6 @@ import io
 import importlib.util
 import json
 import os
-import pwd
 import threading
 import time
 from pathlib import Path
@@ -21,6 +20,7 @@ from deploy.cli import promote_live_interactively
 from deploy.recipe import CommandSpec, compose_recipe, parse_model_config, parse_recipe, parse_robot_config, redact_recipe, split_recipe
 from deploy.store import DeploymentConfigStore, RecipeStore
 from deploy.transport import LocalCommandRunner, RecipeSshRunner, RemoteResult
+from private_paths import is_private
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -756,6 +756,9 @@ def test_python_robot_adapter_examples_are_valid() -> None:
         "host": "robot",
         **json.loads(PYTHON_ADAPTER_CLIENT_PATH.read_text(encoding="utf-8")),
     }
+    if os.name == "nt":
+        adapter = raw["robot"]["client"]["config"]["adapter"]
+        adapter["source_file"] = str(PYTHON_ADAPTER_SOURCE_PATH.parent / Path(adapter["source_file"]).name)
     recipe = parse_recipe(raw)
     assert recipe.robot.client.builtin == "python_adapter"
     compile(PYTHON_ADAPTER_SOURCE_PATH.read_text(encoding="utf-8"), str(PYTHON_ADAPTER_SOURCE_PATH), "exec")
@@ -774,8 +777,8 @@ def test_recipe_store_uses_private_permissions(tmp_path: Path) -> None:
     path = tmp_path / "recipes" / "robot-a-vla.json"
     assert description["version"] == 2
     assert store.get("robot-a-vla")["hosts"]["model"]["auth"]["password"]
-    assert os.stat(path).st_mode & 0o777 == 0o600
-    assert os.stat(path.parent).st_mode & 0o777 == 0o700
+    assert is_private(path)
+    assert is_private(path.parent)
 
 
 def test_recipe_store_describes_local_model_without_auth(tmp_path: Path) -> None:
@@ -799,8 +802,8 @@ def test_component_config_stores_are_separate_and_private(tmp_path: Path) -> Non
 
     assert robot_store.get("robot-a")["kind"] == "robot"
     assert model_store.get("vla-a")["kind"] == "model"
-    assert os.stat(tmp_path / "configs" / "robot" / "robot-a.json").st_mode & 0o777 == 0o600
-    assert os.stat(tmp_path / "configs" / "model" / "vla-a.json").st_mode & 0o777 == 0o600
+    assert is_private(tmp_path / "configs" / "robot" / "robot-a.json")
+    assert is_private(tmp_path / "configs" / "model" / "vla-a.json")
     with pytest.raises(ValueError, match="仅接受 robot"):
         robot_store.save(model.model_dump(mode="json"))
 
@@ -833,6 +836,11 @@ def test_component_config_store_discovers_project_configs_and_saved_override(tmp
 def test_password_ssh_transport_keeps_password_out_of_argv(tmp_path: Path) -> None:
     host = parse_recipe(raw_recipe()).hosts["model"]
     runner = RecipeSshRunner(host, tmp_path / "known_hosts", tmp_path / "askpass")
+    if os.name == "nt":
+        with pytest.raises(ValueError, match="SSH 密钥"):
+            runner.base_command()
+        assert not (tmp_path / "askpass" / "ssh-askpass").exists()
+        return
     command, environment = runner.base_command()
     assert "CHANGE_ME_MODEL_PASSWORD" not in " ".join(command)
     assert environment["EMBODIT_RECIPE_SSH_PASSWORD"] == "CHANGE_ME_MODEL_PASSWORD"
@@ -856,6 +864,11 @@ def test_password_ssh_transport_can_execute_with_resolved_auth(tmp_path: Path, m
         return Completed()
 
     monkeypatch.setattr("deploy.transport.subprocess.run", fake_run)
+    if os.name == "nt":
+        with pytest.raises(ValueError, match="SSH 密钥"):
+            runner.run(["python3", "-c", "print('ok')"])
+        assert not captured
+        return
     result = runner.run(["python3", "-c", "print('ok')"])
     assert result.stdout == "ok\n"
     assert captured["kwargs"]["start_new_session"] is True
@@ -864,6 +877,10 @@ def test_password_ssh_transport_can_execute_with_resolved_auth(tmp_path: Path, m
 
 def test_local_runner_executes_model_commands_without_ssh() -> None:
     runner = LocalCommandRunner()
+    if os.name == "nt":
+        with pytest.raises(ValueError, match="Linux/systemd"):
+            runner.run(["python3", "-c", "print('test')"])
+        return
     result = runner.run(
         ["python3", "-c", "import sys; print(sys.stdin.buffer.read().decode().upper())"],
         input_data=b"embodit",
@@ -2387,6 +2404,13 @@ def test_api_project_config_source_excludes_saved_configs(tmp_path: Path, monkey
 def test_api_checks_local_robot_on_embodit_host(tmp_path: Path, monkeypatch) -> None:
     import settings
 
+    if os.name == "nt":
+        import getpass
+        local_user = getpass.getuser()
+    else:
+        import pwd
+        local_user = pwd.getpwuid(os.geteuid()).pw_name
+
     monkeypatch.setattr(settings, "CACHE_DIR", tmp_path / "cache")
     app = build_app("token", tmp_path, tmp_path)
     check_connection = _endpoint(app, "/api/deploy/robot-connection")
@@ -2397,10 +2421,16 @@ def test_api_checks_local_robot_on_embodit_host(tmp_path: Path, monkeypatch) -> 
     raw["host"] = {
         "connection": "local",
         "address": "127.0.0.1",
-        "user": pwd.getpwuid(os.geteuid()).pw_name,
+        "user": local_user,
         "service_manager": "user",
     }
 
+    if os.name == "nt":
+        from fastapi import HTTPException
+        with pytest.raises(HTTPException) as error:
+            check_connection(DeploymentConfigRequest(config=raw))
+        assert "Linux/systemd" in error.value.detail
+        return
     result = check_connection(DeploymentConfigRequest(config=raw))
 
     assert result["connected"] is True
@@ -2441,8 +2471,8 @@ def test_api_exposes_orchestration_control_routes(tmp_path: Path) -> None:
 
     capabilities = _endpoint(app, "/api/deploy/capabilities", method="GET")()
     catalog = _endpoint(app, "/api/deploy/model-catalog", method="GET")()
-    assert capabilities["features"]["localModelHost"] is True
-    assert capabilities["features"]["localRobotHost"] is True
+    assert capabilities["features"]["localModelHost"] is (os.name != "nt")
+    assert capabilities["features"]["localRobotHost"] is (os.name != "nt")
     assert capabilities["features"]["offlineSingleFrameEvaluation"] is True
     assert capabilities["features"]["hardwareDatasetReplay"] is True
     assert capabilities["features"]["observationOnlyRobotConnection"] is True

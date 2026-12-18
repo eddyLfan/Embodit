@@ -18,6 +18,7 @@ from typing import Any, Iterator
 
 import numpy as np
 
+from .media import open_video
 from .view import CameraRef, DatasetView, EpisodeView
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
@@ -79,17 +80,12 @@ class Mp4FrameSource(FrameSource):
 
     def iter_rgb_samples(self, stride: int = 1) -> Iterator[tuple[int, np.ndarray | None]]:
         stride = max(1, int(stride))
-        import av
-
-        container = av.open(str(self.video_path))
-        stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
-        fps = self.fps or (float(stream.average_rate) if stream.average_rate else 0.0)
-        if self.from_timestamp > 0 and stream.time_base:
-            seek_time = max(0.0, self.from_timestamp - 1.0)
-            container.seek(int(seek_time / stream.time_base), any_frame=False, stream=stream)
         yielded = 0
-        try:
+        with open_video(self.video_path) as (container, stream):
+            fps = self.fps or float(stream.average_rate or 0.0)
+            if self.from_timestamp > 0 and stream.time_base:
+                seek_time = max(0.0, self.from_timestamp - 1.0)
+                container.seek(int(seek_time / stream.time_base), any_frame=False, stream=stream)
             for frame in container.decode(stream):
                 if frame.pts is not None and fps > 0:
                     timestamp = float(frame.pts * stream.time_base)
@@ -106,8 +102,6 @@ class Mp4FrameSource(FrameSource):
                 pixels = frame.to_ndarray(format="rgb24") if yielded % stride == 0 else None
                 yield yielded, pixels
                 yielded += 1
-        finally:
-            container.close()
         if self.expected_frames and yielded != self.expected_frames:
             raise RuntimeError(
                 f"{self.video_path}: episode expected {self.expected_frames} frames, decoded {yielded}"
@@ -156,10 +150,7 @@ class ImageDirFrameSource(FrameSource):
             raise FileNotFoundError(f"图像目录不存在：{self.directory}")
 
     def iter_rgb(self) -> Iterator[np.ndarray]:
-        try:
-            import imageio.v3 as iio
-        except ImportError as error:  # pragma: no cover
-            raise ImportError("读取图像目录需要 imageio") from error
+        from PIL import Image
 
         files = sorted(
             item for item in self.directory.iterdir() if item.suffix.lower() in IMAGE_SUFFIXES
@@ -167,10 +158,9 @@ class ImageDirFrameSource(FrameSource):
         if not files:
             raise ValueError(f"图像目录为空：{self.directory}")
         for item in files:
-            frame = np.asarray(iio.imread(item))
-            if frame.ndim == 2:
-                frame = np.stack([frame] * 3, axis=-1)
-            yield frame[..., :3].astype(np.uint8, copy=False)
+            with Image.open(item) as image:
+                frame = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            yield frame
 
 
 def episode_frame_source(

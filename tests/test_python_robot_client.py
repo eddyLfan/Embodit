@@ -35,6 +35,13 @@ from deploy.assets.python_robot_client import (
 ASSET_PATH = Path(__file__).resolve().parents[1] / "backend" / "deploy" / "assets" / "python_robot_client.py"
 
 
+# These tests execute the managed Linux agent itself. The Windows
+# workbench controls that process remotely and never replaces its watchdog.
+requires_robot_runtime = pytest.mark.skipif(
+    not hasattr(signal, "setitimer"), reason="Managed robot runtime requires POSIX interval timers"
+)
+
+
 def action_config():
     return {
         "width": 3,
@@ -249,6 +256,7 @@ def test_action_validation_supports_per_dimension_tolerance() -> None:
 
 
 @pytest.mark.parametrize("initial_step", [None, 0.2, 0.05])
+@requires_robot_runtime
 def test_recorded_pose_uses_generic_adapter_and_respects_step_limits(tmp_path, initial_step, monkeypatch) -> None:
     monkeypatch.delitem(sys.modules, "pose_adapter", raising=False)
     module_path = tmp_path / "pose_adapter.py"
@@ -287,6 +295,7 @@ def test_recorded_pose_uses_generic_adapter_and_respects_step_limits(tmp_path, i
 
 
 @pytest.mark.parametrize("initial_step", [None, 0.2, 0.05])
+@requires_robot_runtime
 def test_hardware_replay_uses_generic_adapter_and_recorded_fps(tmp_path, initial_step, monkeypatch) -> None:
     monkeypatch.delitem(sys.modules, "replay_adapter", raising=False)
     module_path = tmp_path / "replay_adapter.py"
@@ -329,6 +338,7 @@ def test_hardware_replay_uses_generic_adapter_and_recorded_fps(tmp_path, initial
     assert status["framesApplied"] == 2
 
 
+@requires_robot_runtime
 def test_hardware_replay_delivers_every_frame_when_adapter_is_slower(tmp_path) -> None:
     module_path = tmp_path / "slow_replay_adapter.py"
     module_path.write_text(
@@ -373,6 +383,7 @@ def test_hardware_replay_delivers_every_frame_when_adapter_is_slower(tmp_path) -
     assert result["replayDurationS"] >= 0.75
     assert module.APPLIED[-len(actions):] == actions
 
+@requires_robot_runtime
 def test_recorded_pose_holds_final_target_until_feedback_is_within_robot_tolerance(tmp_path) -> None:
     module_path = tmp_path / "feedback_pose_adapter.py"
     module_path.write_text(
@@ -413,6 +424,7 @@ def test_recorded_pose_holds_final_target_until_feedback_is_within_robot_toleran
     )
 
 
+@requires_robot_runtime
 def test_recorded_pose_reports_failure_when_feedback_never_reaches_target(tmp_path) -> None:
     module_path = tmp_path / "stuck_pose_adapter.py"
     module_path.write_text(
@@ -638,6 +650,7 @@ def safety_rejecting_model_server():
         server.server_close()
 
 
+@requires_robot_runtime
 def test_dry_run_completes_inference_without_importing_vendor_adapter(tmp_path, model_server) -> None:
     config = runtime_config(tmp_path, model_server)
     config_path = tmp_path / "client.json"
@@ -656,6 +669,7 @@ def test_dry_run_completes_inference_without_importing_vendor_adapter(tmp_path, 
         assert process.wait(timeout=5) == 0
 
 
+@requires_robot_runtime
 def test_observe_mode_streams_preview_without_model_or_actions(tmp_path) -> None:
     events_path = tmp_path / "observe-events.jsonl"
     module_path = tmp_path / "observe_adapter.py"
@@ -724,6 +738,7 @@ class Adapter:
     assert events[-1] == "stop_observation"
 
 
+@requires_robot_runtime
 def test_adapter_dry_run_streams_real_observations_without_applying_actions(tmp_path, model_server) -> None:
     events_path = tmp_path / "events.jsonl"
     module_path = tmp_path / "observing_adapter.py"
@@ -783,6 +798,7 @@ class Adapter:
     assert events[-1] == "stop_observation"
 
 
+@requires_robot_runtime
 def test_adapter_dry_run_keeps_streaming_after_action_safety_rejection(
     tmp_path, safety_rejecting_model_server
 ) -> None:
@@ -830,6 +846,7 @@ class Adapter:
         assert process.wait(timeout=5) == 0
 
 
+@requires_robot_runtime
 def test_live_runtime_uses_only_the_generic_adapter_contract(tmp_path, model_server) -> None:
     applied_path = tmp_path / "applied.jsonl"
     module_path = tmp_path / "fake_adapter.py"
@@ -868,6 +885,7 @@ class Adapter:
     assert rows == ModelHandler.actions
 
 
+@requires_robot_runtime
 def test_live_runtime_holds_and_continues_after_unsafe_model_chunk(
     tmp_path, safety_rejecting_model_server
 ) -> None:
@@ -909,6 +927,7 @@ def test_live_runtime_holds_and_continues_after_unsafe_model_chunk(
     assert rows[2:] == [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
 
 
+@requires_robot_runtime
 def test_live_runtime_without_maximum_steps_runs_until_explicitly_stopped(tmp_path, model_server) -> None:
     applied_path = tmp_path / "unbounded-applied.jsonl"
     module_path = tmp_path / "unbounded_adapter.py"
@@ -953,6 +972,7 @@ class Adapter:
         assert process.wait(timeout=5) == 0
 
 
+@requires_robot_runtime
 def test_live_async_runtime_prefetches_before_current_chunk_finishes(
     tmp_path, prefetch_model_server
 ) -> None:
@@ -1029,6 +1049,7 @@ def test_async_inference_keeps_the_observation_used_for_its_action_chunk() -> No
     assert result["observationLatencyMs"] == 2.5
 
 
+@requires_robot_runtime
 def test_live_async_runtime_validates_next_chunk_against_last_applied_action(
     tmp_path,
     monkeypatch,
@@ -1103,6 +1124,7 @@ def test_live_async_runtime_validates_next_chunk_against_last_applied_action(
     assert "max_step" in status["safetyError"]
 
 
+@requires_robot_runtime
 def test_live_synchronous_validates_only_actions_selected_for_execution(
     tmp_path,
     monkeypatch,
@@ -1168,6 +1190,7 @@ def test_live_synchronous_validates_only_actions_selected_for_execution(
     assert status["safetyRejections"] == 0
 
 
+@requires_robot_runtime
 def test_live_runtime_faults_when_adapter_call_exceeds_watchdog(tmp_path, model_server) -> None:
     module_path = tmp_path / "slow_adapter.py"
     module_path.write_text(
@@ -1201,6 +1224,7 @@ class Adapter:
     assert "watchdog_timeout_s" in status["error"]
 
 
+@requires_robot_runtime
 def test_adapter_dry_run_clears_rejections_after_safe_chunk(
     tmp_path, model_server, monkeypatch
 ) -> None:
@@ -1273,6 +1297,7 @@ def test_async_execution_budget_is_applied_after_expired_prefix():
     assert align_async_action_chunk(actions, elapsed_steps=20, maximum_steps=10) == actions[20:]
 
 
+@requires_robot_runtime
 def test_pose_feedback_reports_joint_exceeding_its_own_tolerance():
     from deploy.assets.python_robot_client import settle_target_feedback
     class Adapter:
@@ -1284,6 +1309,7 @@ def test_pose_feedback_reports_joint_exceeding_its_own_tolerance():
         settle_target_feedback(Adapter(), config, [0.,0.,0.], 1., [.01,.01,1.], .001, .001, 1)
 
 
+@requires_robot_runtime
 def test_replay_refuses_to_continue_when_start_feedback_is_stuck(tmp_path):
     path = tmp_path / "stuck_replay.py"
     path.write_text("APPLIED=[]\nclass Adapter:\n def __init__(self,config): pass\n def start(self): pass\n def stop(self): pass\n def observe(self): return {'state':[0.,0.,0.]}\n def apply_action(self,row): APPLIED.append(row)\n")
@@ -1312,6 +1338,7 @@ def run_client_for_status(config):
     "values,passed",
     [([[0.65], [0.65], [0.65]], False), ([[0], [0], [9]], True), ([[1.5], [1.5], [1.5]], False)],
 )
+@requires_robot_runtime
 def test_dry_run_and_live_share_initial_window_rules(
     tmp_path, monkeypatch, mode, policy, values, passed
 ):
@@ -1381,6 +1408,7 @@ def test_runtime_safety_preserves_stricter_initial_limit():
     assert result["horizon"] == 10 and config["horizon"] == 50
 
 
+@requires_robot_runtime
 def test_repeated_dry_run_applies_live_first_step_limit(tmp_path, monkeypatch):
     class Adapter:
         def start_observation(self):
@@ -1431,6 +1459,7 @@ def test_repeated_dry_run_applies_live_first_step_limit(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("target", [[0.5, 3.0, 0.0], [0.5, 0.0, float("nan")]])
+@requires_robot_runtime
 def test_pose_invalid_target_sends_no_commands(monkeypatch, target):
     class Adapter:
         applied = []
@@ -1449,6 +1478,7 @@ def test_pose_invalid_target_sends_no_commands(monkeypatch, target):
     assert adapter.applied == []
 
 
+@requires_robot_runtime
 def test_pose_uses_robot_limits_and_prevalidates_full_path(monkeypatch):
     class Adapter:
         applied = []
@@ -1496,6 +1526,7 @@ def test_pose_transition_respects_limits_without_changing_model_checks():
 
 @pytest.mark.parametrize("mode", ["synchronous", "asynchronous"])
 @pytest.mark.parametrize("policy", ["enforce", "warn"])
+@requires_robot_runtime
 def test_live_later_chunk_step_policy_with_fake_robot(tmp_path, monkeypatch, mode, policy):
     class Adapter:
         applied = []

@@ -250,13 +250,13 @@ def test_v3_export_rejects_video_path_collision(tmp_path: Path) -> None:
         open_dataset(root).export_subset(tmp_path / "output", [0])
 
 
-def test_v3_inspect_rejects_video_symlink_outside_dataset(tmp_path: Path) -> None:
+def test_v3_inspect_rejects_video_symlink_outside_dataset(tmp_path: Path, make_symlink) -> None:
     root = _write_v3_with_shared_video_shard(tmp_path / "source")
     video = root / "videos" / "camera" / "chunk-000" / "file-000.mp4"
     external = tmp_path / "outside.mp4"
     external.write_bytes(video.read_bytes())
     video.unlink()
-    video.symlink_to(external)
+    make_symlink(video, external)
 
     with pytest.raises(ValueError, match="超出数据集目录"):
         open_dataset(root).inspect()

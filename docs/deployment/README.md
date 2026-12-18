@@ -1,6 +1,6 @@
 # Robot Deployment Guide
 
-> Same-host model and robot clients now connect directly. SSH forwarding below applies to separate hosts; concise SDK configs require no ROS.
+> Colocated clients and models use local HTTP. Separate hosts use SSH forwarding. Concise SDK configs require no ROS.
 
 [工作台最小配置与测试流程 / Quick start](quickstart.md)
 
@@ -10,6 +10,8 @@ This guide covers model, robot, and safety integration. Embodit provides softwar
 
 ## 1. Identify the three logical roles
 
+Windows can host the workbench. Manage the Linux robot and model hosts over OpenSSH with key authentication. Set `identity_file` and `adapter.source_file` to absolute Windows paths. Use Linux paths for remote executables, working directories and weights. Local systemd examples require a Linux workbench.
+
 Before editing configuration, decide which physical machine runs each role:
 
 ```text
@@ -18,14 +20,14 @@ Embodit Host [Web UI / config / preflight / orchestration / logs]
   └─ local or SSH → Robot Host
                         ├─ ROS bring-up or vendor SDK
                         ├─ Robot Client: observe, validate actions, control robot
-                        └─ SSH local-forward → Model Host
+                        └─ Inference → Model Host (direct or via workbench)
 ```
 
 - `local` always means the exact machine running the Embodit process, not merely another host on the same LAN.
 - `ssh` means Embodit manages a different machine over SSH.
 - Robot Host means the compute node running ROS/SDK and Robot Client. If the vendor controller cannot run these processes, add a Jetson or IPC and treat that computer as Robot Host.
-- Embodit is only the control plane. Robot Client and the robot's independent safety chain own execution and safety.
-- Robot Host currently initiates a restricted SSH tunnel to Model Host for every deployment. In addition to Embodit reaching managed targets, Robot Host must therefore reach Model Host over SSH.
+- Robot Client executes actions on the robot. Its independent safety chain remains essential on every route.
+- Separate hosts default to an SSH tunnel from robot to model. Mode C also supports forwarding through the workbench.
 
 Configuration consists of reusable Robot and Model Configs plus the Recipe v2 composed from them.
 
@@ -38,7 +40,7 @@ Choose the physical layout first, then copy templates. The `local/ssh` values be
 | A. Robot-side Embodit + cloud model | Embodit and Robot Host share one machine; model runs on a cloud GPU | `local` | `ssh` | A Jetson/IPC is beside the robot and inference runs on a cloud development host; recommended cloud layout |
 | B. Workstation model + separate robot | Embodit and model share a workstation; Robot Host is separate | `ssh` | `local` | The lab workstation has a GPU and connects to the robot over Ethernet |
 | C. Three separate hosts | Embodit, Robot Host, and Model Host are all separate | `ssh` | `ssh` | Inference runs on a separate GPU server while the control plane stays on the operator workstation |
-| D. Fully colocated | All three roles share one machine | `local` | `local` | The robot computer has enough GPU/CPU; the current implementation still uses a localhost SSH tunnel |
+| D. Fully colocated | All three roles share one machine | `local` | `local` | The robot computer has enough GPU and CPU for local inference over HTTP |
 
 ### 2.1 Mode A: Embodit and robot colocated, model in the cloud
 
@@ -125,20 +127,18 @@ export ROBOT_SSH_PASSWORD='<robot-password>'
 
 ### 2.3 Mode C: Embodit, robot, and model on separate hosts
 
-Both configs use `connection: ssh`. The network must allow all three paths:
+Use the [robot](../../config/deployment/ssh/robot.json) and [model](../../config/deployment/ssh/model.json) templates. For both, set `connection=ssh` and `auth.type=key`. Use a hostname or IP and port directly reachable from the workbench. SSH aliases are unsupported.
 
-- Embodit Host → Robot Host SSH;
-- Embodit Host → Model Host SSH;
-- Robot Host → Model Host SSH.
+The robot uses systemd. The model template runs a foreground SSH session with `host.service_manager=ssh`. This requires Linux, Bash, `python3` and the model environment, without requiring systemd. It supports managed providers with `endpoint.bind=127.0.0.1`. Use systemd for `external`. Exiting the workbench service stops the foreground model. Network loss can delay cleanup.
 
-Use the Mode B SSH `host` for Robot Config and the Mode A SSH `host` for Model
-Config. Set the address, user, and authentication for both targets, then export
-both credentials:
+Choose the inference route independently in the model config's `host` object.
 
-```bash
-export ROBOT_SSH_PASSWORD='<robot-password>'
-export MODEL_SSH_PASSWORD='<model-password>'
-```
+| `tunnel_via` | Required access | Effect |
+|---|---|---|
+| `robot` (default) | Robot Host can SSH to Model Host. Optionally set `tunnel_address` and `tunnel_port` for that connection. | A restricted robot tunnel key is installed on Model Host at startup. |
+| `workbench` | Workbench can SSH to two distinct address/port pairs using keys. Omit `tunnel_address` and `tunnel_port`. | Inference passes through the workbench. Keep it online. No robot tunnel key is installed on Model Host. |
+
+For the relay, set `"tunnel_via": "workbench"` in **model.json** under `host`. The robot's `tunnel.local_bind` and model's `endpoint.bind` must both be `127.0.0.1`. With a Windows workbench, observations and predictions pass through the Windows computer.
 
 ### 2.4 Mode D: Embodit, robot, and model fully colocated
 
@@ -148,10 +148,10 @@ The robot client connects directly to the local model HTTP endpoint. No SSH tunn
 
 | Device | Requirements |
 |---|---|
-| Embodit Host | Linux, Python 3.10+, uv, OpenSSH client, writable project directory |
-| Robot Host | Python 3, systemd/systemd-run, OpenSSH client, ssh-keygen/ssh-keyscan, ROS or vendor SDK, independent hardware limits and emergency stop |
+| Embodit Host | Windows with pip or Linux with uv, Python 3.10+, writable project directory, OpenSSH client for remote targets |
+| Robot Host | Linux, Python 3, systemd/systemd-run, ROS or vendor SDK, independent hardware limits and emergency stop. The robot-initiated tunnel also needs OpenSSH client, ssh-keygen and ssh-keyscan. |
 | Remote Robot Host | Above requirements plus an OpenSSH server that accepts the Embodit login |
-| Model Host | systemd, provider runtime, checkpoint; a remote model also needs an OpenSSH server |
+| Model Host | Linux, provider runtime, checkpoint, systemd or a foreground SSH session. Remote hosts need an OpenSSH server. |
 | Local target | Config `host.user` equals the user running Embodit; for user systemd, both `systemctl --user` and `systemd-run --user` work |
 
 Keep model `endpoint.bind` on `127.0.0.1`. Do not expose it publicly to make cross-host access work; use the restricted SSH tunnel.
@@ -159,6 +159,8 @@ Keep model `endpoint.bind` on `127.0.0.1`. Do not expose it publicly to make cro
 ## 3. Prepare configuration for the selected mode
 
 ### 3.1 Copy templates
+
+On Windows follow the [SSH setup guide](quickstart.md). The commands below use a Linux workbench.
 
 ```bash
 mkdir -p config/local
@@ -184,7 +186,7 @@ Replace `host` according to section 2, then edit every device-specific value:
 | `initial_pose` | verified safe pose, joint order, units, tolerance |
 | `robot.client` | `ros2_standard`, `python_adapter`, or custom Client; observation mapping and controller |
 | `action.limits` | real absolute limits, per-step limits, action dimensions |
-| `tunnel.local_port` | robot-local model access port; in Mode D it must differ from the model port |
+| `tunnel.local_port` | Robot-local model access port, unused in Mode D |
 
 ### 3.3 Edit Model Config
 
@@ -242,10 +244,12 @@ Embodit uses plain HTTP with a bearer token and has no built-in TLS. Do not expo
 | `user` | Yes | Target user; no spaces or `@` |
 | `auth` | SSH only | See below; forbidden for `local` |
 | `connect_timeout_s` | No | `1..60`, default `8` |
-| `host_key_policy` | No | `accept-new` or `strict` |
-| `service_manager` | No | `system` or `user` systemd |
+| `host_key_policy` | No | `accept-new`, `strict`, or `openssh`; `openssh` reuses the Windows user `~/.ssh/known_hosts` |
+| `service_manager` | No | `system` or `user` systemd. Remote models also support `ssh` foreground sessions. |
+| `tunnel_via` | Model only | `robot` (default) or `workbench` as described in section 2.3 |
+| `tunnel_address`, `tunnel_port` | Model only | Alternate SSH target for the robot-initiated tunnel to the same model host |
 
-Choose one SSH authentication form.
+Windows and the workbench relay require keys. Linux workbenches with the default route also support password authentication.
 
 Key:
 
@@ -530,7 +534,7 @@ class MyVLA:
         return self.model.predict(observations, **kwargs)
 ```
 
-Set `entrypoint` to `module:ClassName`, or use a factory `create_model(checkpoint, **load_kwargs)`. `load_method` and `predict_method` override method names. Output must be finite `[horizon][width]`. Embodit generates `/health`, `/infer`, serialization, request limits, and systemd supervision.
+Set `entrypoint` to `module:ClassName`, or use a factory `create_model(checkpoint, **load_kwargs)`. `load_method` and `predict_method` override method names. Output must be finite `[horizon][width]`. Embodit supplies `/health`, `/infer`, serialization and request limits, then runs the model with the selected service manager.
 
 ### 8.3 Built-in checkpoint providers
 
@@ -560,7 +564,7 @@ Robot `tunnel` fields:
 | `health_path` | Default `/health` |
 | `startup_timeout_s` | Tunnel health timeout |
 
-The composed Recipe also contains `source_host` (`robot`), `destination_host` (`model`), `remote_bind` (from `endpoint.bind`), and `remote_port` (from `endpoint.port`); component Configs do not set them. Embodit creates a deployment-specific Ed25519 key on the robot, restricts it to that forwarding destination, and maintains a separate `known_hosts` file.
+Composition fills `source_host` (`robot`), `destination_host` (`model`), `remote_bind` (from `endpoint.bind`) and `remote_port` (from `endpoint.port`). Only the robot-initiated SSH tunnel creates a deployment-specific Ed25519 key on the robot, limits forwarding to that destination and uses separate `known_hosts`.
 
 Runtime fields:
 
@@ -575,16 +579,16 @@ Runtime fields:
 
 ## 10. Read-only preflight and startup
 
-“Run preflight” performs actual read-only checks: schema, host connectivity/user/tools, systemd manager access, model workdir/checkpoint/source/Python, ROS setup/CLI, and—when ROS is already running—graph, types, rates, and freshness. A stopped ROS graph produces a warning because managed bring-up happens later.
+Preflight checks the schema, host connectivity, users, required tools, model paths and Python. It checks systemd only where configured. For ROS it checks setup and CLI, then graph, types, rates and freshness if ROS is running. A stopped ROS graph produces a warning.
 
-Preflight never starts services, creates a tunnel, powers the robot, or sends actions. Runtime repeats mandatory checks in order:
+For the robot-initiated tunnel, preflight checks TCP reachability from the robot to the model SSH port. **Preflight does not verify SSH forwarding permissions.** It starts no services, creates no tunnel, installs no keys and sends no power or motion commands. Startup follows the selected route.
 
 ```text
-host/systemd
-→ tunnel credentials
+host and service manager
+→ tunnel credentials (robot-initiated SSH only)
 → Model Runner + checkpoint
 → direct model health
-→ robot tunnel + tunneled health
+→ inference route and health check
 → ROS bring-up
 → graph/type/rate/freshness
 → power_on
@@ -657,7 +661,7 @@ Before normal experiments, test stop, hold, E-stop, Client crash, model timeout,
 
 ## 12. Diagnostics
 
-Managed units:
+The following units apply to components managed by systemd. For foreground SSH models and workbench relays, check the Model or Tunnel logs in the workbench.
 
 ```text
 embodit-model-<deployment-id>.service
@@ -668,10 +672,10 @@ embodit-client-<deployment-id>.service
 
 | Failure | First checks |
 |---|---|
-| host/systemd | SSH auth, host key, user, system/user manager access |
+| host/service manager | SSH login and host key, systemd access or Linux Bash and Python 3 for foreground models |
 | model environment | workdir, Python, checkpoint, CUDA, provider deps |
 | model health | load logs, input schema, port conflict |
-| tunnel | robot-to-model SSH address/port and key restriction |
+| tunnel | For the default route, check the robot-to-model SSH address, port and key restrictions. For a relay, check workbench connectivity and forwarding permissions on both servers. |
 | ROS readiness | setup order, Domain ID/Master URI, names, types, rates, header time |
 | initial pose | joint order, units, controller state, measured tolerance |
 | client safety | action shape, NaN/Inf, absolute limits, max step, watchdog |

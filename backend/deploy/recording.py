@@ -11,8 +11,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from compat import replace_file
+from private_paths import private_directory, private_file
+
 
 _STOP = object()
+_MAX_QUEUED_FRAMES = 3
 
 
 class DeploymentVideoRecorder:
@@ -31,7 +35,7 @@ class DeploymentVideoRecorder:
         width: int = 1280,
         height: int = 720,
     ) -> None:
-        self.output_root = output_root.resolve()
+        self.output_root = output_root.absolute()
         self.deployment_id = deployment_id
         self.orchestration_id = orchestration_id
         self.segment = segment
@@ -44,7 +48,8 @@ class DeploymentVideoRecorder:
         )
         self.width = width - (width % 2)
         self.height = height - (height % 2)
-        self._queue: queue.Queue[dict[str, Any] | object] = queue.Queue(maxsize=3)
+        # Reserve one slot for the stop signal even if the encoder stalls.
+        self._queue: queue.Queue[dict[str, Any] | object] = queue.Queue(maxsize=_MAX_QUEUED_FRAMES + 1)
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
         self._last_capture_ns: int | None = None
@@ -60,8 +65,7 @@ class DeploymentVideoRecorder:
         with self._lock:
             if self._thread is not None:
                 raise RuntimeError("录制器已经启动")
-            self.output_root.mkdir(parents=True, exist_ok=True)
-            self.output_root.chmod(0o700)
+            private_directory(self.output_root)
             safe_deployment = re.sub(r"[^A-Za-z0-9._-]+", "-", self.deployment_id).strip("-._") or "deployment"
             timestamp = time.strftime("%Y%m%d-%H%M%S")
             filename = (
@@ -86,13 +90,11 @@ class DeploymentVideoRecorder:
             if self._status != "recording" or captured_ns == self._last_capture_ns:
                 return
             self._last_capture_ns = captured_ns
-        try:
-            self._queue.put_nowait(preview)
-        except queue.Full:
-            # Keep control/telemetry responsive.  Dropping a stale video frame is
-            # preferable to blocking the deployment monitor or action loop.
-            with self._lock:
+            # All producers hold this lock. The consumer can only free slots.
+            if self._queue.qsize() >= _MAX_QUEUED_FRAMES:
                 self._dropped_frames += 1
+                return
+            self._queue.put_nowait(preview)
 
     def stop(self, *, timeout_s: float = 30.0) -> dict[str, Any]:
         with self._lock:
@@ -101,7 +103,7 @@ class DeploymentVideoRecorder:
                 return self.snapshot()
             if self._status == "recording":
                 self._status = "finalizing"
-        self._queue.put(_STOP)
+                self._queue.put_nowait(_STOP)
         if thread is not threading.current_thread():
             thread.join(timeout=timeout_s)
         with self._lock:
@@ -164,8 +166,8 @@ class DeploymentVideoRecorder:
                 container.mux(packet)
             container.close()
             container = None
-            part_path.replace(path)
-            path.chmod(0o600)
+            private_file(part_path)
+            replace_file(part_path, path)
             with self._lock:
                 self._status = "saved"
                 self._finished_ns = time.time_ns()

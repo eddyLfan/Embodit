@@ -86,7 +86,7 @@ def test_v21_subset_recomputes_statistics_after_renumbering(tmp_path: Path) -> N
     assert episode_rows[0]["stats"]["action"]["mean"] == [11.0]
 
 
-def test_v21_rejects_data_directory_symlink_outside_dataset(tmp_path: Path) -> None:
+def test_v21_rejects_data_directory_symlink_outside_dataset(tmp_path: Path, make_symlink) -> None:
     source = tmp_path / "source"
     _write_json(
         source / "meta" / "info.json",
@@ -108,13 +108,13 @@ def test_v21_rejects_data_directory_symlink_outside_dataset(tmp_path: Path) -> N
         ),
         shard,
     )
-    (source / "data").symlink_to(external_data, target_is_directory=True)
+    make_symlink(source / "data", external_data)
 
     with pytest.raises(ValueError, match="超出数据集目录"):
         LeRobotV21Adapter(source).get_timeseries(0)
 
 
-def test_v3_rejects_data_directory_symlink_outside_dataset(tmp_path: Path) -> None:
+def test_v3_rejects_data_directory_symlink_outside_dataset(tmp_path: Path, make_symlink) -> None:
     source = tmp_path / "source"
     _write_json(
         source / "meta" / "info.json",
@@ -133,7 +133,7 @@ def test_v3_rejects_data_directory_symlink_outside_dataset(tmp_path: Path) -> No
         pa.table({"episode_index": pa.array([0], type=pa.int64())}),
         data_shard,
     )
-    (source / "data").symlink_to(external_data, target_is_directory=True)
+    make_symlink(source / "data", external_data)
 
     with pytest.raises(ValueError, match="超出数据集目录"):
         validate_v3_dataset(source)

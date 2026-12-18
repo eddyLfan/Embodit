@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import os
 import re
-import shutil
 import struct
-import subprocess
-import tempfile
-import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,31 +15,9 @@ import numpy as np
 
 from .base import DatasetAdapter, DatasetWriter
 from .detect import collect_mcap_files
-from .media import decode_mp4_frames, normalize_frame_uint8
+from .media import cached_video, decode_mp4_frames, normalize_frame_uint8, stream_to_mp4
+from .path_safety import staged_dataset_file
 from .view import FORMAT_MCAP, CameraRef, DatasetView, EpisodeView
-
-_video_locks: dict[str, threading.Lock] = {}
-_video_locks_guard = threading.Lock()
-
-
-def _new_staging_file(output: Path) -> Path:
-    """Create a unique same-directory file for no-overwrite publication."""
-    descriptor, name = tempfile.mkstemp(
-        prefix=f".{output.name}.building-",
-        suffix=output.suffix,
-        dir=output.parent,
-    )
-    os.close(descriptor)
-    return Path(name)
-
-
-def _publish_staging_file(staging: Path, output: Path) -> None:
-    """Publish ``staging`` atomically without replacing a concurrent target."""
-    try:
-        os.link(staging, output)
-    except FileExistsError as error:
-        raise FileExistsError(f"目标已存在：{output}") from error
-    staging.unlink()
 
 
 def _require_mcap():
@@ -53,15 +26,6 @@ def _require_mcap():
     except ImportError as error:
         raise ImportError("读取 MCAP 需要安装 mcap：uv/pip install mcap") from error
     return make_reader
-
-
-def _ffmpeg_exe() -> str:
-    try:
-        import imageio_ffmpeg
-
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception as error:  # noqa: BLE001
-        raise ImportError("MCAP 视频预览需要 imageio-ffmpeg：uv/pip install imageio-ffmpeg") from error
 
 
 def _is_image_topic(topic: str, schema_name: str | None = None) -> bool:
@@ -216,7 +180,9 @@ def _decode_compressed_image(data: bytes) -> tuple[bytes, str] | None:
     if not fmt:
         if payload[:2] == b"\xff\xd8":
             fmt = "jpeg"
-        elif payload[:8] == b"\x00\x00\x00\x01" or payload[:4] == b"\x00\x00\x01":
+        elif payload.startswith(b"\x89PNG\r\n\x1a\n"):
+            fmt = "png"
+        elif payload.startswith((b"\x00\x00\x00\x01", b"\x00\x00\x01")):
             fmt = "h264"
         else:
             fmt = "bin"
@@ -341,15 +307,29 @@ def _episode_window(ep: EpisodeView) -> tuple[int | None, int | None]:
         return None, None
     start_ns = int(start)
     end_ns = int(end)
-    if end_ns < start_ns or (start_ns == 0 and end_ns == 0):
+    # Missing multi-file summary statistics use (0, 0) as a sentinel. A
+    # gap-split episode with a single anchor message at t=0 is a real window.
+    if end_ns < start_ns or (start_ns == end_ns == 0 and not ep.extras.get("anchorTopic")):
         return None, None
     return start_ns, end_ns
 
 
-def _outside_window(log_time: int, start_ns: int | None, end_ns: int | None) -> bool:
-    if start_ns is None or end_ns is None:
-        return False
-    return log_time < start_ns or log_time > end_ns
+def _time_filter(ep: EpisodeView) -> dict[str, int]:
+    """Translate inclusive episode bounds to MCAP's half-open index query."""
+    start, end = _episode_window(ep)
+    if start is None or end is None:
+        return {}
+    return {"start_time": start, "end_time": end + 1}
+
+
+def _topic_images(file_path: Path, ep: EpisodeView, topic: str):
+    make_reader = _require_mcap()
+    with file_path.open("rb") as handle:
+        reader = make_reader(handle)
+        for _, _, message in reader.iter_messages(topics=[topic], **_time_filter(ep)):
+            decoded = _decode_compressed_image(message.data)
+            if decoded:
+                yield decoded
 
 
 def _quick_file_meta(file_path: Path) -> dict[str, Any]:
@@ -455,7 +435,7 @@ class McapAdapter(DatasetAdapter):
                 for _schema, channel, message in reader.iter_messages(topics=[anchor]):
                     if channel.topic == anchor:
                         anchor_times.append(message.log_time)
-            topics[anchor]["times"] = sorted(anchor_times)
+            topics[anchor]["times"] = anchor_times
 
         start_ns = int(meta.get("start_ns") or 0)
         end_ns = int(meta.get("end_ns") or 0)
@@ -656,7 +636,6 @@ class McapAdapter(DatasetAdapter):
         """Decode numeric / pose payloads for trajectory visualization."""
         make_reader = _require_mcap()
         file_path, ep = self._episode_mcap(episode_index)
-        start_ns, end_ns = _episode_window(ep)
         view = self.inspect()
         joint_topics = list(view.extras.get("jointTopics") or [])
         if not joint_topics:
@@ -668,12 +647,12 @@ class McapAdapter(DatasetAdapter):
         float_series: dict[str, list[list[float]]] = {}
         with file_path.open("rb") as handle:
             reader = make_reader(handle)
-            for schema, channel, message in reader.iter_messages(topics=joint_topics or None):
-                if joint_topics and channel.topic not in joint_topics:
-                    continue
-                if _outside_window(message.log_time, start_ns, end_ns):
-                    continue
+            for schema, channel, message in reader.iter_messages(
+                topics=joint_topics or None, **_time_filter(ep)
+            ):
                 schema_name = schema.name if schema else ""
+                if not joint_topics and _is_image_topic(channel.topic, schema_name):
+                    continue
                 if "pose" in channel.topic.lower() or "poseinframe" in schema_name.lower():
                     pose = _decode_pose_in_frame(message.data)
                     if pose is not None:
@@ -718,153 +697,71 @@ class McapAdapter(DatasetAdapter):
 
     def iter_topic_frames(self, episode: EpisodeView, topic: str):
         """Yield RGB frames directly from one MCAP image topic."""
-        make_reader = _require_mcap()
         file_path = Path(episode.extras.get("mcapFile") or "")
         if not file_path.is_file():
             file_path, episode = self._episode_mcap(episode.episode_index)
-        start_ns, end_ns = _episode_window(episode)
         codec = None
         decoded_count = 0
-
-        def decode_image(payload: bytes, fmt: str):
+        for payload, fmt in _topic_images(file_path, episode, topic):
             if fmt in {"jpeg", "jpg", "png"}:
                 from PIL import Image
 
                 with Image.open(io.BytesIO(payload)) as image:
-                    return np.asarray(image.convert("RGB"), dtype=np.uint8)
-            return None
-
-        with file_path.open("rb") as handle:
-            reader = make_reader(handle)
-            for _schema, channel, message in reader.iter_messages(topics=[topic]):
-                if channel.topic != topic or _outside_window(message.log_time, start_ns, end_ns):
-                    continue
-                decoded = _decode_compressed_image(message.data)
-                if not decoded:
-                    continue
-                payload, fmt = decoded
-                image = decode_image(payload, fmt)
-                if image is not None:
                     decoded_count += 1
-                    yield image
-                    continue
-                if fmt not in {"h264", "avc", "video/h264"}:
-                    raise ValueError(f"暂不支持的图像编码：{fmt}")
-                if codec is None:
-                    import av
+                    yield np.asarray(image.convert("RGB"), dtype=np.uint8)
+                continue
+            if fmt not in {"h264", "avc", "video/h264"}:
+                raise ValueError(f"暂不支持的图像编码：{fmt}")
+            if codec is None:
+                import av
 
-                    codec = av.CodecContext.create("h264", "r")
-                    codec.thread_type = "AUTO"
-                for packet in codec.parse(payload):
-                    for frame in codec.decode(packet):
-                        decoded_count += 1
-                        yield frame.to_ndarray(format="rgb24")
-            if codec is not None:
-                for packet in codec.parse(b""):
-                    for frame in codec.decode(packet):
-                        decoded_count += 1
-                        yield frame.to_ndarray(format="rgb24")
-                for frame in codec.decode(None):
+                codec = av.CodecContext.create("h264", "r")
+                codec.thread_type = "AUTO"
+            for packet in codec.parse(payload):
+                for frame in codec.decode(packet):
                     decoded_count += 1
                     yield frame.to_ndarray(format="rgb24")
+        if codec is not None:
+            for packet in codec.parse(b""):
+                for frame in codec.decode(packet):
+                    decoded_count += 1
+                    yield frame.to_ndarray(format="rgb24")
+            for frame in codec.decode(None):
+                decoded_count += 1
+                yield frame.to_ndarray(format="rgb24")
         if decoded_count == 0:
             raise ValueError(f"话题无可解码图像帧：{topic}")
 
     def materialize_topic_video(self, episode_index: int, topic: str) -> Path:
-        """Extract CompressedImage payloads and remux to a cached MP4 for browser playback."""
-        file_path, ep = self._episode_mcap(episode_index)
-        start_ns, end_ns = _episode_window(ep)
-        stamp = f"{file_path.stat().st_mtime_ns}:{file_path.stat().st_size}:{episode_index}:{topic}:{start_ns}:{end_ns}"
-        digest = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:16]
+        """Feed compressed packets straight to FFmpeg without a raw video spool."""
         from settings import MCAP_VIDEO_CACHE_DIR
 
-        cache_dir = MCAP_VIDEO_CACHE_DIR
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        out = cache_dir / f"{digest}.mp4"
-        if out.is_file() and out.stat().st_size > 0:
-            return out
+        file_path, ep = self._episode_mcap(episode_index)
 
-        with _video_locks_guard:
-            lock = _video_locks.setdefault(digest, threading.Lock())
-        with lock:
-            if out.is_file() and out.stat().st_size > 0:
-                return out
-            make_reader = _require_mcap()
-            fmt = "h264"
-            frame_count = 0
-            ffmpeg = _ffmpeg_exe()
-            with tempfile.TemporaryDirectory(prefix="embody-mcap-") as tmp:
-                tmp_path = Path(tmp)
-                raw_path = tmp_path / "stream.bin"
-                # Stream payloads straight to disk instead of accumulating
-                # the whole video in a Python list.
-                with file_path.open("rb") as handle, raw_path.open("wb") as raw_out:
-                    reader = make_reader(handle)
-                    for _schema, channel, message in reader.iter_messages(topics=[topic]):
-                        if channel.topic != topic:
-                            continue
-                        if _outside_window(message.log_time, start_ns, end_ns):
-                            continue
-                        decoded = _decode_compressed_image(message.data)
-                        if not decoded:
-                            continue
-                        payload, detected = decoded
-                        fmt = detected or fmt
-                        raw_out.write(payload)
-                        frame_count += 1
-                if frame_count == 0:
-                    raise ValueError(f"话题无图像帧：{topic}")
-                tmp_out = tmp_path / "out.mp4"
-                if fmt in {"h264", "avc", "video/h264"}:
-                    cmd = [
-                        ffmpeg,
-                        "-y",
-                        "-fflags",
-                        "+genpts",
-                        "-f",
-                        "h264",
-                        "-i",
-                        str(raw_path),
-                        "-c",
-                        "copy",
-                        "-an",
-                        "-movflags",
-                        "+faststart",
-                        str(tmp_out),
-                    ]
-                elif fmt in {"jpeg", "jpg", "png"}:
-                    # Image sequence concat via image2pipe is awkward for mixed sizes;
-                    # remux as mjpeg.
-                    cmd = [
-                        ffmpeg,
-                        "-y",
-                        "-f",
-                        "image2pipe",
-                        "-vcodec",
-                        "mjpeg" if fmt in {"jpeg", "jpg"} else "png",
-                        "-i",
-                        str(raw_path),
-                        "-c:v",
-                        "libx264",
-                        "-preset",
-                        "veryfast",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-an",
-                        "-movflags",
-                        "+faststart",
-                        str(tmp_out),
-                    ]
-                else:
-                    raise ValueError(f"暂不支持的图像编码：{fmt}")
-                result = subprocess.run(cmd, capture_output=True, check=False)
-                if result.returncode != 0 or not tmp_out.is_file():
-                    detail = (result.stderr or b"").decode("utf-8", errors="ignore")[-400:]
-                    raise RuntimeError(f"MCAP 视频转码失败：{detail}")
-                tmp_partial = out.with_name(out.name + ".part")
-                shutil.move(str(tmp_out), tmp_partial)
-                tmp_partial.replace(out)
-            return out
+        def render(output: Path) -> None:
+            images = _topic_images(file_path, ep, topic)
+            first = next(images, None)
+            if first is None:
+                raise ValueError(f"话题无图像帧：{topic}")
+            payload, fmt = first
+            copy_video = fmt in {"h264", "avc", "video/h264"}
+            if copy_video:
+                args = ["-fflags", "+genpts", "-f", "h264"]
+            elif fmt in {"jpeg", "jpg", "png"}:
+                args = ["-f", "image2pipe", "-vcodec", "png" if fmt == "png" else "mjpeg"]
+            else:
+                raise ValueError(f"暂不支持的图像编码：{fmt}")
+
+            def packets():
+                yield payload
+                for packet, _ in images:
+                    yield packet
+
+            stream_to_mp4(packets(), output, args, copy_video=copy_video)
+
+        return cached_video(
+            MCAP_VIDEO_CACHE_DIR, file_path, (episode_index, topic, *_episode_window(ep)), render
+        )
 
     def export_subset(
         self,
@@ -885,12 +782,8 @@ class McapAdapter(DatasetAdapter):
         output = output.expanduser().resolve()
         if output.suffix.lower() != ".mcap":
             output = output.with_suffix(".mcap")
-        if output.exists():
-            raise FileExistsError(f"目标已存在：{output}")
-        output.parent.mkdir(parents=True, exist_ok=True)
 
-        staging = _new_staging_file(output)
-        try:
+        with staged_dataset_file(output) as staging:
             with staging.open("wb") as dst:
                 writer = Writer(dst)
                 writer.start()
@@ -901,9 +794,13 @@ class McapAdapter(DatasetAdapter):
                     start_ns, end_ns = _episode_window(ep)
                     with file_path.open("rb") as src:
                         reader = make_reader(src)
-                        for schema, channel, message in reader.iter_messages():
-                            if _outside_window(message.log_time, start_ns, end_ns):
-                                continue
+                        # A complete single-episode file has no unrelated chunks
+                        # to seek past. Still trim non-anchor messages at the edges.
+                        bounds = _time_filter(ep) if len(view.episodes) > 1 else {}
+                        for schema, channel, message in reader.iter_messages(**bounds):
+                            if start_ns is not None and end_ns is not None:
+                                if not start_ns <= message.log_time <= end_ns:
+                                    continue
                             schema_key = (schema.name if schema else "", schema.data if schema else b"")
                             if schema and schema_key not in schema_ids:
                                 schema_ids[schema_key] = writer.register_schema(
@@ -927,10 +824,6 @@ class McapAdapter(DatasetAdapter):
                 writer.finish()
                 dst.flush()
                 os.fsync(dst.fileno())
-            _publish_staging_file(staging, output)
-        except BaseException:
-            staging.unlink(missing_ok=True)
-            raise
         return {
             "output": str(output),
             "totalEpisodes": len(selected),
@@ -983,9 +876,6 @@ class McapWriter(DatasetWriter):
         output = output.expanduser().resolve()
         if output.suffix.lower() != ".mcap":
             output = output.with_suffix(".mcap")
-        if output.exists():
-            raise FileExistsError(f"目标已存在：{output}")
-        output.parent.mkdir(parents=True, exist_ok=True)
         mapping = mapping or {}
         state_topic = mapping.get("state_topic", "/observation/state")
         action_topic = mapping.get("action_topic", "/action")
@@ -996,8 +886,7 @@ class McapWriter(DatasetWriter):
         fps = float(meta.get("fps") or mapping.get("fps") or 30.0)
         gap_ns = int(3.0 * 1e9)
 
-        staging = _new_staging_file(output)
-        try:
+        with staged_dataset_file(output) as staging:
             with staging.open("wb") as handle:
                 writer = Writer(handle)
                 writer.start()
@@ -1090,10 +979,6 @@ class McapWriter(DatasetWriter):
                 writer.finish()
                 handle.flush()
                 os.fsync(handle.fileno())
-            _publish_staging_file(staging, output)
-        except BaseException:
-            staging.unlink(missing_ok=True)
-            raise
         return {
             "output": str(output),
             "totalEpisodes": total_episodes,

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import sys
@@ -70,6 +69,7 @@ MODEL_PROVIDER_CATALOG = [
     },
 ]
 
+from compat import exclusive_file_lock, open_lock_file, replace_file  # noqa: E402
 from convert.pipeline import convert_dataset  # noqa: E402
 from convert.registry import list_conversion_targets, pair_capability  # noqa: E402
 from convert.jobs import (  # noqa: E402
@@ -116,7 +116,7 @@ from labels.store import (  # noqa: E402
     now_iso,
     preset_tags,
     save_labels,
-    upsert_label,
+    upsert_labels,
 )
 from qc.jobs import (  # noqa: E402
     cancel_job as cancel_qc_job,
@@ -196,6 +196,10 @@ class LabelsSaveRequest(BaseModel):
     dataset: str
     path: str | None = None
     labels: list[dict[str, Any]]
+
+
+class LabelsBatchRequest(LabelsLoadRequest):
+    labels: list[dict[str, Any]] = Field(min_length=1)
 
 
 class LabelUpsertRequest(BaseModel):
@@ -363,17 +367,8 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
         """Serialize ownership checks and publication across processes."""
         target.parent.mkdir(parents=True, exist_ok=True)
         lock_path = target.with_name(f".{target.name}.lock")
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(lock_path, flags, 0o600)
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(descriptor)
+        with open_lock_file(lock_path) as handle, exclusive_file_lock(handle):
+            yield
 
     def read_progress_document(target: Path) -> dict[str, Any]:
         try:
@@ -408,7 +403,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
         dataset = sandboxed(dataset_raw, what="数据集路径")
         if not (dataset.is_file() or dataset.is_dir()):
             raise HTTPException(status_code=404, detail=f"数据集不存在：{dataset}")
-        expected = default_labels_path(dataset).resolve()
+        expected = sandboxed(default_labels_path(dataset), what="标签文件路径")
         if requested_raw is not None:
             requested = sandboxed(requested_raw, what="标签文件路径")
             if requested != expected:
@@ -471,21 +466,18 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
             )
         return HTMLResponse(page, headers=token_response_headers)
 
-    @app.get("/app.js")
-    def javascript() -> FileResponse:
-        return FileResponse(web_root / "app.js", media_type="text/javascript", headers={"Cache-Control": "no-store"})
+    def web_asset(name: str):
+        def serve() -> FileResponse:
+            media_type = "text/css" if name.endswith(".css") else "text/javascript"
+            return FileResponse(web_root / name, media_type=media_type, headers={"Cache-Control": "no-store"})
 
-    @app.get("/styles.css")
-    def stylesheet() -> FileResponse:
-        return FileResponse(web_root / "styles.css", media_type="text/css", headers={"Cache-Control": "no-store"})
+        app.add_api_route(f"/{name}", serve, methods=["GET"], name=name)
 
-    @app.get("/i18n.js")
-    def i18n_javascript() -> FileResponse:
-        return FileResponse(web_root / "i18n.js", media_type="text/javascript", headers={"Cache-Control": "no-store"})
-
-    @app.get("/utils.js")
-    def utils_javascript() -> FileResponse:
-        return FileResponse(web_root / "utils.js", media_type="text/javascript", headers={"Cache-Control": "no-store"})
+    for name in (
+        "app.js", "styles.css", "i18n.js", "utils.js", "browser.js",
+        "review.js", "operations.js", "qc.js",
+    ):
+        web_asset(name)
 
     @app.get("/images/{name}")
     def image_asset(name: str) -> FileResponse:
@@ -502,6 +494,8 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
         return {
             "ok": True,
             "browseRoot": str(browse_root),
+            "pathStyle": "windows" if os.name == "nt" else "posix",
+            "drives": [] if settings.SANDBOX_PATHS else local_drives(),
             "supportedFormats": list(SUPPORTED_FORMATS),
             "formatLabels": FORMAT_LABELS,
             "pathSandbox": {"enabled": settings.SANDBOX_PATHS, "root": str(browse_root)},
@@ -519,6 +513,8 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
         except PermissionError as error:
             raise HTTPException(status_code=403, detail=f"没有权限读取：{requested}") from error
         parent = requested.parent if requested.parent != requested else None
+        if settings.SANDBOX_PATHS and requested == browse_root:
+            parent = None
         fmt = detect_format(requested)
         return {
             "path": str(requested),
@@ -581,7 +577,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
         if dataset_root.is_file():
             dataset_root = dataset_root.parent
         relative_path = Path(relative)
-        if relative_path.is_absolute():
+        if relative_path.anchor:
             raise HTTPException(status_code=400, detail="视频路径必须是相对路径")
         video_path = (dataset_root / relative_path).resolve()
         if not is_inside(dataset_root, video_path) or not video_path.is_file():
@@ -652,7 +648,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
             "version": 3,
             "dataset": str(dataset),
             "updatedAt": now_iso(),
-            "updatedBy": os.environ.get("USER", "unknown"),
+            "updatedBy": os.environ.get("USER") or os.environ.get("USERNAME", "unknown"),
             "states": normalized,
             "quarantineReasons": quarantine_reasons,
         }
@@ -679,7 +675,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
                     stream.write("\n")
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(temporary, target)
+                replace_file(temporary, target)
                 temporary = None
         except HTTPException:
             raise
@@ -841,11 +837,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
 
     @app.get("/api/convert/jobs", dependencies=[Depends(authorize)])
     def convert_jobs_list(limit: int = 30) -> dict[str, Any]:
-        rows = []
-        for job in list_convert_jobs(jobs_dir, limit=limit):
-            refreshed = refresh_convert_job(jobs_dir, str(job.get("jobId") or ""))
-            if refreshed is not None:
-                rows.append(refreshed)
+        rows = list_convert_jobs(jobs_dir, limit=limit, refresh=True)
         return {"jobs": rows, "jobsDir": str(jobs_dir)}
 
     @app.post("/api/convert/jobs/{job_id}/dismiss", dependencies=[Depends(authorize)])
@@ -881,13 +873,19 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
 
     @app.post("/api/labels/upsert", dependencies=[Depends(authorize)])
     def labels_upsert(request: LabelUpsertRequest) -> dict[str, Any]:
+        return labels_batch(LabelsBatchRequest(dataset=request.dataset, path=request.path, labels=[request.label]))
+
+    @app.post("/api/labels/batch", dependencies=[Depends(authorize)])
+    def labels_batch(request: LabelsBatchRequest) -> dict[str, Any]:
         path = labels_sidecar(request.dataset, request.path)
-        label = dict(request.label)
-        label.setdefault("updated_at", now_iso())
-        label.setdefault("updated_by", os.environ.get("USER", "user"))
+        timestamp = now_iso()
+        user = os.environ.get("USER") or os.environ.get("USERNAME", "user")
+        for label in request.labels:
+            label.setdefault("updated_at", timestamp)
+            label.setdefault("updated_by", user)
         try:
-            labels = upsert_label(path, label)
-        except Exception as error:  # noqa: BLE001
+            labels = upsert_labels(path, request.labels)
+        except (ValueError, TypeError, KeyError, OSError) as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         return {"path": str(path), "labels": labels}
 
@@ -935,13 +933,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
     @app.get("/api/qc/scans", dependencies=[Depends(authorize)])
     def qc_scans(dataset: str | None = None) -> dict[str, Any]:
         target = str(sandboxed(dataset, what="数据集路径")) if dataset else None
-        rows = []
-        for job in list_qc_jobs(qc_jobs_dir, limit=100):
-            patched = refresh_qc_job(qc_jobs_dir, str(job.get("jobId") or ""))
-            if patched is None:
-                continue
-            if target is None or patched.get("dataset") == target:
-                rows.append(patched)
+        rows = list_qc_jobs(qc_jobs_dir, limit=100, dataset=target, refresh=True)
         return {"jobs": rows}
 
     @app.get("/api/qc/scans/{scan_id}/status", dependencies=[Depends(authorize)])
@@ -1050,7 +1042,10 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
         dependencies=[Depends(authorize)],
     )
     def qc_selection_preview(scan_id: JobIdPath, request: QCQueryRequest) -> dict[str, Any]:
-        return qc_selected_episode_indices(resolve_qc_report(scan_id), request.filters)
+        try:
+            return qc_selected_episode_indices(resolve_qc_report(scan_id), request.filters)
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
 
     @app.get("/api/qc/scans/{scan_id}/export-report", dependencies=[Depends(authorize)])
     def qc_export_report(scan_id: JobIdPath, kind: str = "episodes") -> Response:
@@ -1212,8 +1207,8 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
                 "composableDeployment": True,
                 "managedSshTunnel": True,
                 "remoteSystemd": True,
-                "localModelHost": True,
-                "localRobotHost": True,
+                "localModelHost": os.name != "nt",
+                "localRobotHost": os.name != "nt",
                 "rosReadiness": True,
                 "continuousLoop": True,
                 "recording": True,
@@ -1236,6 +1231,13 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
             recipe = parse_deployment_recipe(request.recipe)
             doctor = DeploymentOrchestration(recipe, deploy_root / "preflight" / recipe.deployment_id)
             return doctor.read_only_preflight()
+        except Exception as error:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @app.post("/api/deploy/probe", dependencies=[Depends(authorize)])
+    def test_inference_route(request: DeploymentRecipeRequest) -> dict[str, Any]:
+        try:
+            return deployment_orchestrations.test_inference_route(request.recipe)
         except Exception as error:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -1311,8 +1313,10 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
         return {"name": name, "recipe": recipe}
 
     @app.get("/api/deploy/orchestrations", dependencies=[Depends(authorize)])
-    def list_deployment_orchestrations() -> dict[str, Any]:
-        values = deployment_orchestrations.list()
+    def list_deployment_orchestrations(
+        active_only: Annotated[bool, Query(alias="activeOnly")] = False,
+    ) -> dict[str, Any]:
+        values = deployment_orchestrations.list(active_only=active_only)
         return {"orchestrations": values, "count": len(values)}
 
     @app.post("/api/deploy/orchestrations", dependencies=[Depends(authorize)])
@@ -1808,6 +1812,16 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
     return app
 
 
+def local_drives() -> list[str]:
+    """List Windows drive letters without probing removable or network storage."""
+    if os.name != "nt":
+        return []
+    import ctypes
+
+    mask = ctypes.windll.kernel32.GetLogicalDrives()
+    return [f"{chr(65 + index)}:\\" for index in range(26) if mask & (1 << index)]
+
+
 def existing_root(path: Path) -> Path:
     resolved = path.expanduser().resolve()
     if not resolved.is_dir():
@@ -1835,14 +1849,21 @@ def main() -> None:
     parser.add_argument("--browse-root", type=Path, default=Path.cwd())
     parser.add_argument("--token", required=True)
     args = parser.parse_args()
+    serve(args.token, args.browse_root, args.host, args.port)
+
+
+def serve(
+    token: str, browse_root: Path, host: str, port: int, *,
+    announce: bool = False, open_browser: bool = False,
+) -> None:
     loopback_hosts = {"127.0.0.1", "localhost", "::1"}
-    if "EMBODIT_SANDBOX" not in os.environ and args.host not in loopback_hosts:
+    if "EMBODIT_SANDBOX" not in os.environ and host not in loopback_hosts:
         settings.SANDBOX_PATHS = True
         print(
-            f"path guard enabled automatically for non-loopback listener {args.host}",
+            f"path guard enabled automatically for non-loopback listener {host}",
             file=sys.stderr,
         )
-    elif not settings.SANDBOX_PATHS and args.host not in loopback_hosts:
+    elif not settings.SANDBOX_PATHS and host not in loopback_hosts:
         print(
             "WARNING: path guard is explicitly disabled on a non-loopback listener; "
             "authenticated clients can access paths allowed by the service account",
@@ -1854,7 +1875,9 @@ def main() -> None:
         from cache_manager import cleanup as cleanup_cache
         from cache_manager import maintain
 
-        maintenance = maintain()
+        # Windows keeps its own cache. Never migrate a side-by-side Linux
+        # checkout's job history into a native Windows service.
+        maintenance = cleanup_cache("auto") if os.name == "nt" else maintain()
         if maintenance.get("removed") or (maintenance.get("migration") or {}).get("moved"):
             print(
                 "cache maintenance:",
@@ -1890,8 +1913,23 @@ def main() -> None:
     except Exception as error:  # noqa: BLE001
         print(f"cache maintenance warning: {type(error).__name__}: {error}", file=sys.stderr)
     web_root = Path(__file__).resolve().parent.parent / "web"
-    app = build_app(args.token, args.browse_root, web_root)
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)
+    app = build_app(token, browse_root, web_root)
+    if not announce:
+        uvicorn.run(app, host=host, port=port, log_level="warning", access_log=False)
+        return
+
+    # Reserve the listener before opening a URL which carries a login token.
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning", access_log=False)
+    with config.bind_socket() as listener:
+        listener.listen(config.backlog)
+        port = listener.getsockname()[1]
+        url = f"http://{host}:{port}/?{urlencode({'token': token})}"
+        print(f"Embodit   {browse_root}\n{url}\nCtrl+C to stop. Keep this link private.", flush=True)
+        if open_browser:
+            import webbrowser
+
+            webbrowser.open(url)
+        uvicorn.Server(config).run(sockets=[listener])
 
 
 if __name__ == "__main__":

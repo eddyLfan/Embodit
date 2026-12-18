@@ -1,0 +1,19 @@
+{
+  "kind": "model",
+  "config_id": "workspace-model",
+  "name": "Workspace Model",
+  "host": {
+    "connection": "ssh",
+    "address": "workspace.example.invalid",
+    "port": 22,
+    "user": "workspace",
+    "service_manager": "ssh",
+    "auth": {"type": "key", "identity_file": "C:/Users/YOUR_USER/.ssh/workspace_key"}
+  },
+  "entrypoint": "my_vla:MyVLA",
+  "checkpoint": "/path/to/checkpoint",
+  "python_executable": "/path/to/model-env/bin/python",
+  "source_path": "/path/to/model/project",
+  "action_horizon": 25,
+  "prompt": "perform the task"
+}

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+from collections import Counter
+from functools import lru_cache
 import threading
 import time
 from pathlib import Path
@@ -102,12 +105,26 @@ def _detect_format_uncached(path: Path) -> str | None:
         if (path / "meta" / "episodes.jsonl").is_file():
             return FORMAT_LEROBOT_V21
 
-    # Directory of HDF5 / MCAP files (multi-file dirs count as one dataset)
-    if collect_hdf5_files(path):
-        return FORMAT_HDF5
-    if collect_mcap_files(path):
-        return FORMAT_MCAP
-    return None
+    # Probe each directory at most once. Nested HDF5 has priority over MCAP,
+    # even when an MCAP file occurs directly under the requested directory.
+    pending = [path]
+    found = None
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    name = os.path.normcase(entry.name)
+                    if entry.is_dir():
+                        if current == path:
+                            pending.append(Path(entry.path))
+                    elif name.endswith((".h5", ".hdf5")):
+                        return FORMAT_HDF5
+                    elif name.endswith(".mcap"):
+                        found = FORMAT_MCAP
+        except OSError:
+            continue
+    return found
 
 
 def resolve_dataset_path(path: Path) -> Path:
@@ -136,8 +153,16 @@ def _labels_brief(dataset_path: Path) -> dict[str, Any] | None:
         labels_path = dataset_path.with_name(dataset_path.name + ".labels.jsonl")
     else:
         labels_path = dataset_path / "labels.jsonl"
-    if not labels_path.is_file():
+    try:
+        stat = labels_path.stat()
+    except OSError:
         return None
+    return _label_summary(labels_path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=512)
+def _label_summary(labels_path: Path, inode: int, size: int, mtime_ns: int) -> dict[str, Any] | None:
+    """Reuse summaries until the sidecar changes or is atomically replaced."""
     count = 0
     episodes: set[int] = set()
     tags: dict[str, int] = {}
@@ -151,6 +176,8 @@ def _labels_brief(dataset_path: Path) -> dict[str, Any] | None:
                     row = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if not isinstance(row, dict):
+                    continue
                 count += 1
                 try:
                     episodes.add(int(row.get("episode_index")))
@@ -158,7 +185,7 @@ def _labels_brief(dataset_path: Path) -> dict[str, Any] | None:
                     pass
                 for tag in row.get("tags") or []:
                     tags[str(tag)] = tags.get(str(tag), 0) + 1
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     if count == 0:
         return None
@@ -201,71 +228,41 @@ def dataset_brief(dataset_path: Path, fmt: str | None) -> dict[str, Any] | None:
 
 def list_entries(directory: Path) -> list[dict[str, Any]]:
     directory = directory.expanduser().resolve()
-    entries: list[dict[str, Any]] = []
-    children = sorted(
-        (item for item in directory.iterdir() if not item.name.startswith(".")),
-        key=lambda item: (not item.is_dir(), item.name.lower()),
-    )
-    sibling_mcaps = [item for item in children if item.is_file() and item.suffix.lower() == ".mcap"]
-    sibling_hdf5 = [
-        item for item in children if item.is_file() and item.suffix.lower() in {".hdf5", ".h5"}
-    ]
-    multi_mcap_folder = len(sibling_mcaps) > 1
-    multi_hdf5_folder = len(sibling_hdf5) > 1
-    for item in children:
+    children: list[tuple[bool, Path, str | None]] = []
+    formats = {".hdf5": FORMAT_HDF5, ".h5": FORMAT_HDF5, ".mcap": FORMAT_MCAP}
+    with os.scandir(directory) as items:
+        for entry in items:
+            if entry.name.startswith("."):
+                continue
+            try:
+                item = Path(entry.path)
+                if entry.is_dir():
+                    children.append((True, item, None))
+                elif (fmt := formats.get(item.suffix.lower())) and entry.is_file():
+                    children.append((False, item, fmt))
+            except OSError:
+                continue
+
+    # A multi-file folder is one dataset. Its individual recordings stay
+    # openable, but only the folder receives a dataset badge and summary.
+    counts = Counter(fmt for _, _, fmt in children if fmt)
+    children.sort(key=lambda row: (not row[0], row[1].name.lower()))
+    entries = []
+    for is_dir, item, file_format in children:
         try:
-            if item.is_dir():
-                fmt = detect_format(item)
-                entries.append(
-                    {
-                        "name": item.name,
-                        "path": str(item),
-                        "isDir": True,
-                        "isDataset": fmt is not None,
-                        "format": fmt,
-                        "formatLabel": FORMAT_LABELS.get(fmt or "", ""),
-                        "brief": dataset_brief(item, fmt),
-                    }
-                )
-            elif item.suffix.lower() in {".hdf5", ".h5", ".mcap"}:
-                # In a multi-file folder, the directory is the dataset — do not
-                # badge every episode file as its own dataset.
-                if item.suffix.lower() == ".mcap" and multi_mcap_folder:
-                    entries.append(
-                        {
-                            "name": item.name,
-                            "path": str(item),
-                            "isDir": False,
-                            "isDataset": False,
-                            "format": FORMAT_MCAP,
-                            "formatLabel": FORMAT_LABELS[FORMAT_MCAP],
-                        }
-                    )
-                    continue
-                if item.suffix.lower() in {".hdf5", ".h5"} and multi_hdf5_folder:
-                    entries.append(
-                        {
-                            "name": item.name,
-                            "path": str(item),
-                            "isDir": False,
-                            "isDataset": False,
-                            "format": FORMAT_HDF5,
-                            "formatLabel": FORMAT_LABELS[FORMAT_HDF5],
-                        }
-                    )
-                    continue
-                fmt = detect_format(item)
-                entries.append(
-                    {
-                        "name": item.name,
-                        "path": str(item),
-                        "isDir": False,
-                        "isDataset": fmt is not None,
-                        "format": fmt,
-                        "formatLabel": FORMAT_LABELS.get(fmt or "", ""),
-                        "brief": dataset_brief(item, fmt),
-                    }
-                )
+            fmt = detect_format(item) if is_dir else file_format
+            single = is_dir or counts[fmt] == 1
+            row = {
+                "name": item.name,
+                "path": str(item),
+                "isDir": is_dir,
+                "isDataset": single and fmt is not None,
+                "format": fmt,
+                "formatLabel": FORMAT_LABELS.get(fmt or "", ""),
+            }
+            if single:
+                row["brief"] = dataset_brief(item, fmt)
+            entries.append(row)
         except PermissionError:
             continue
     return entries

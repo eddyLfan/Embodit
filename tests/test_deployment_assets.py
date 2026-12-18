@@ -16,6 +16,9 @@ MODELS = sorted(ASSET.glob("*.model.json"))
 @pytest.mark.parametrize("model_path", MODELS, ids=lambda p: p.stem)
 def test_model_profiles_compose_with_s1(model_path):
     robot = json.loads((ASSET / "robot.json").read_text())
+    # Only the uploaded source is local. SDK and model paths belong to Linux.
+    adapter = robot["robot"]["client"]["config"]["adapter"]
+    adapter["source_file"] = str(Path(adapter["source_file"].replace("/path/to/Embodit", str(ROOT))))
     model = json.loads(model_path.read_text())
     body = model.get("model", model)
     kwargs = body["load_kwargs"]

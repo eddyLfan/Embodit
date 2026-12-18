@@ -213,7 +213,7 @@ assert.ok(appSource.includes('historyPoints.concat(state.deploymentLiveStateHist
 assert.ok(appSource.includes('const xMinimum = -10;'));
 assert.ok(appSource.includes('context.setLineDash(dashed ? [7, 5] : [])'));
 assert.ok(appSource.includes('action?.skippedPrefixSteps'));
-assert.ok(htmlSource.includes('<option value="shared" selected>真实物理量程</option>'));
+assert.match(htmlSource, /<option value="shared" selected[^>]*>真实物理量程<\/option>/);
 assert.ok(appSource.includes('context.bezierCurveTo('));
 assert.ok(offlineReplaySyncFunction.includes('const frameChanged = nextFrame !== replay.frame;'));
 assert.ok(appSource.includes('const robotState = snapshot?.robotState;'));
@@ -263,7 +263,9 @@ assert.ok(robotConnectionFunction.includes("await api('/api/deploy/orchestration
 assert.ok(robotConnectionFunction.includes('Recovered robot connection after a lost connect response'));
 assert.ok(appSource.includes('error.status = response.status'));
 assert.ok(appSource.includes('if (state.deploymentSessionId) {'));
-assert.ok(appSource.includes('Never overwrite that'));
+assert.ok(appSource.includes('session === state.deploymentSessionId'));
+assert.ok(appSource.includes('active?.[`${kind}ConfigId`]'));
+assert.ok(appSource.includes('state.deploymentPromptPending = false'));
 const modelPreparationFunction = appSource.slice(
   appSource.indexOf('async function prepareDeploymentModel'),
   appSource.indexOf('async function disconnectDeploymentRobot'),

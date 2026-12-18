@@ -8,6 +8,8 @@ datasets are treated as read-only; derived datasets are written to a new path.
 
 ## 1. Start and path scope
 
+On Windows, double-click [embodit.cmd](../../embodit.cmd) or run `.\embodit.cmd "D:\Robot data"` in PowerShell. Use the drive selector and enter absolute paths on the host for exports and merges. On Linux or WSL, run the following command.
+
 ```bash
 bash embodit.sh start /path/to/datasets
 ```
@@ -69,6 +71,9 @@ dataset when overwritten. Quarantine reasons come from
 [`../../config/data/review.json`](../../config/data/review.json); do not rename a
 reason ID after use—disable it with `enabled: false`.
 
+Bulk decisions apply to all matching episodes across pages. Undo restores the
+last single or bulk decision, including quarantine reasons.
+
 The label sidecar location is fixed:
 
 - directory dataset: `<dataset>/labels.jsonl`;
@@ -90,10 +95,10 @@ review file, and labels do not silently alter either selection.
 | `standard` | Integrity, freeze, exposure, blur, camera shake, motion, and gripper checks | Routine scan |
 | `deep` | Higher sampling rate and resolution | Final audit |
 
-Reports contain the effective configuration, a lightweight dataset fingerprint,
-detector versions, findings, evidence intervals, thresholds, coverage, and
-review audit. The fingerprint uses path/size/mtime and structural information;
-it is not a cryptographic content hash.
+With caching enabled, a matching dataset fingerprint, configuration and detector
+version allow reuse of automatic checks. Each scan gets a separate report.
+Manual decisions and reviews stay in the original report. The fingerprint uses
+file metadata, dataset structure and task text without hashing entire videos.
 
 | Field | Meaning |
 |---|---|

@@ -20,8 +20,10 @@ priority over feature volume.
 
 ## Development Setup
 
-Requirements are Linux, Python 3.10 or newer, `uv`, Git, and Node.js 20 or newer
-for frontend checks.
+Use Linux or Windows, Python 3.10+, `uv`, Git and Node.js 20+ for frontend checks.
+On Windows set `$env:UV_PROJECT_ENVIRONMENT = '.venv-windows'` and
+`$env:PYTHONUTF8 = '1'` in PowerShell before syncing. Start the workbench
+with `.\embodit.cmd`. The managed robot runtime tests require Linux.
 
 ```bash
 git clone https://github.com/eddyLfan/Embodit.git
@@ -59,7 +61,7 @@ The main module boundaries are:
 | Deployment | `backend/deploy/` | Config/Recipe validation, transport, orchestration, robot/model clients |
 | Web UI | `web/` | Browser state, media, localization, interaction |
 | Service entry | `embodit.sh`, `backend/cache_manager.py` | Environment, process state, logs, cache retention |
-| Tests | `tests/`, `web/frontend-regressions.test.js` | Python and frontend regression coverage |
+| Tests | `tests/`, `web/*.test.js` | Python and frontend regression coverage |
 
 Format behavior is documented in [docs/data/README.md](docs/data/README.md), and
 deployment behavior in [docs/deployment/README.md](docs/deployment/README.md).
@@ -137,10 +139,8 @@ changes, explain why instead of copying an older result from documentation.
 Use Node.js 20 or newer for frontend syntax and regression checks:
 
 ```bash
-node --check web/app.js
-node --check web/i18n.js
-node --check web/utils.js
-node --test web/frontend-regressions.test.js
+for file in web/*.js; do node --check "$file"; done
+node --test web/*.test.js
 ```
 
 Run the repository-level static checks:

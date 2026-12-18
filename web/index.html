@@ -38,7 +38,7 @@
           <option value="en">English</option>
         </select>
       </label>
-      <div class="server-status"><i></i><span data-i18n="serverConnected">开发机服务已连接</span></div>
+      <div id="serverStatus" class="server-status pending" role="status"><i></i><span data-i18n="serverConnecting">正在连接</span></div>
       <button id="headerToggle" class="header-toggle" data-i18n-title="collapseHeader" data-i18n-aria="collapseHeader" title="收起顶栏" aria-label="收起或展开顶栏"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 7.5 6 3.5 10 7.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     </div>
   </header>
@@ -46,15 +46,28 @@
   <div id="dataWorkspace" class="primary-workspace">
   <main id="chooser" class="chooser">
     <section class="chooser-card">
-      <div class="section-title"><div><h2 data-i18n="chooseTitle">选择数据集</h2></div></div>
+      <div class="section-title">
+        <h2 data-i18n="chooseTitle">选择数据集</h2>
+        <span id="folderInfo" class="folder-info" role="status"></span>
+      </div>
       <div class="path-bar">
-        <button id="goParent" data-i18n-title="parentDir" title="上一级">↑</button>
-        <input id="pathInput" spellcheck="false" placeholder="/path/to/dataset">
+        <button id="goParent" data-i18n-title="parentDir" data-i18n-aria="parentDir" disabled>
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
+        </button>
+        <select id="driveSelect" data-i18n-aria="chooseDrive" data-i18n-title="chooseDrive" hidden></select>
+        <input id="pathInput" spellcheck="false" data-i18n-aria="serverPath" placeholder="/path/to/dataset">
         <button id="browsePath" data-i18n="browseDir">浏览目录</button>
         <button id="openPath" class="primary" data-i18n="openDataset">打开数据集</button>
       </div>
-      <div id="folderInfo" class="folder-info"></div>
-      <div id="folderList" class="folder-list"><div class="loading" data-i18n="connectingRemote">正在连接远端目录…</div></div>
+      <div class="folder-tools">
+        <label class="folder-search">
+          <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input id="folderSearch" type="search" data-i18n-placeholder="folderSearch" data-i18n-aria="folderSearch" autocomplete="off">
+        </label>
+        <select id="folderType" data-i18n-aria="folderType"></select>
+      </div>
+      <div id="folderList" class="folder-list"><div class="loading" data-i18n="connectingRemote">正在连接目录…</div></div>
+      <div id="folderPager" class="list-pager hidden"></div>
     </section>
   </main>
 
@@ -72,6 +85,7 @@
     </section>
     <section id="summary" class="summary"></section>
     <section class="mode-toolbar mode-only-filter">
+      <button id="undoDecision" disabled data-i18n="undoDecision">撤销</button>
       <button id="loadProgress" data-i18n="loadProgress">载入进度</button>
       <button id="saveProgress" data-i18n="saveProgress">保存进度</button>
       <button id="createDataset" class="primary" data-i18n="exportDataset">导出数据集</button>
@@ -90,11 +104,13 @@
           </select>
         </div>
         <div class="bulk-actions mode-only-filter">
+          <span id="bulkScope"></span>
           <button data-bulk="pass" data-i18n="bulkPass">全部通过</button>
           <button data-bulk="review" data-i18n="bulkReview">全部待审</button>
           <button data-bulk="quarantine" data-i18n="bulkQuarantine">全部隔离</button>
         </div>
         <div id="episodeList" class="episode-list"></div>
+        <div id="episodePager" class="list-pager"></div>
       </aside>
 
       <div id="splitSidebar" class="splitter splitter-col" role="separator" aria-orientation="vertical" tabindex="0" data-i18n-title="resizeSidebar" title="拖动调整列表宽度 · 双击复位"></div>
@@ -120,9 +136,9 @@
         </div>
         <div id="splitStrip" class="splitter splitter-row" role="separator" aria-orientation="horizontal" tabindex="0" data-i18n-title="resizeStrip" title="拖动调整视频区高度 · 双击复位"></div>
         <div class="transport">
-          <button id="playPause" class="play-button">▶</button>
+          <button id="playPause" class="play-button" data-i18n-aria="playPauseLabel">▶</button>
           <div class="timeline-stack">
-            <input id="timeline" type="range" min="0" max="1" value="0" step="0.001">
+            <input id="timeline" data-i18n-aria="timelineLabel" type="range" min="0" max="1" value="0" step="0.001">
             <div id="qcTimelineOverlay" class="qc-timeline-overlay mode-only-filter" aria-label="自动质检异常区间"></div>
           </div>
           <span id="timeLabel">00:00.000 / 00:00.000</span>
@@ -131,10 +147,6 @@
         </div>
         <section id="qcEvidencePanel" class="qc-evidence-panel mode-only-filter" aria-live="polite"></section>
         <section id="signalPanel" class="signal-panel mode-only-browse-annotate">
-          <div class="signal-prompt">
-            <span class="signal-label" data-i18n="promptLabel">Prompt</span>
-            <strong id="episodePrompt" class="signal-prompt-text">—</strong>
-          </div>
           <div class="signal-traj">
             <div class="signal-traj-head">
               <span class="signal-label" data-i18n="trajLabel">动作轨迹</span>
@@ -208,97 +220,105 @@
           <h2 id="deploymentTitle" data-i18n="deployTitle">真机部署工作台</h2>
         </div>
         <div class="deployment-title-status">
+          <button id="refreshDeployment" type="button" data-i18n="refresh">刷新</button>
           <span id="deploymentState" class="deployment-state">disconnected</span>
         </div>
       </div>
       <div class="deployment-safety-bar">
-        <strong>实验模式</strong><span>真机运行前确认急停可用。</span>
+        <strong data-i18n="deployExperimental">实验模式</strong>
+        <span data-i18n="deploySafety">真机运行前确认硬件急停可用。</span>
         <div class="deployment-safety-actions">
-          <button id="stopDeployment" hidden disabled>关闭部署</button>
+          <button id="stopDeployment" data-i18n="deployStop" hidden disabled>关闭部署</button>
         </div>
       </div>
       <div class="deployment-layout">
         <aside class="deployment-config-pane" aria-label="部署配置">
-          <div class="deployment-sidebar-head">
-            <div class="deployment-pane-title"><strong>部署操作</strong></div>
-          </div>
+          <nav class="deployment-sidebar-head" aria-label="Deployment">
+            <button type="button" data-panel="connect" aria-pressed="true" data-i18n="deploySetup">连接与任务</button>
+            <button type="button" data-panel="control" aria-pressed="false" data-i18n="deployControl">调度与位姿</button>
+            <button type="button" data-panel="offline" aria-pressed="false" data-i18n="deployOfflineTitle">离线评测</button>
+          </nav>
           <div class="deployment-config-scroll">
             <div class="deployment-operation-flow">
-              <section class="deployment-operation-step">
-                <div class="deployment-step-number">1</div>
+              <section class="deployment-operation-step" data-group="connect">
                 <div class="deployment-step-body">
-                  <label for="deploymentRobotSelect">选择本体</label>
+                  <label for="deploymentRobotSelect" data-i18n="deployChooseRobot">选择本体</label>
                   <select id="deploymentRobotSelect" aria-label="选择本体"><option value="">正在载入…</option></select>
                   <div class="deployment-inline-status">
                     <span id="deploymentRobotStatus" class="deployment-component-status idle"><i></i>未检测连接</span>
                     <span class="deployment-connection-actions">
-                      <button id="checkDeploymentRobot" type="button" disabled>连接</button>
-                      <button id="disconnectDeploymentRobot" type="button" disabled>断开</button>
+                      <button id="checkDeploymentRobot" type="button" disabled data-i18n="deployLink">连接</button>
+                      <button id="disconnectDeploymentRobot" type="button" disabled data-i18n="deployUnlink">断开</button>
                     </span>
                   </div>
                   <small id="deploymentRobotDetail" class="deployment-status-detail"></small>
                 </div>
               </section>
-              <section class="deployment-operation-step">
-                <div class="deployment-step-number">2</div>
+              <section class="deployment-operation-step" data-group="connect">
                 <div class="deployment-step-body">
-                  <label for="deploymentModelSelect">选择并启动模型</label>
+                  <label for="deploymentModelSelect" data-i18n="deployChooseModel">选择并启动模型</label>
                   <select id="deploymentModelSelect" aria-label="选择模型"><option value="">正在载入…</option></select>
                   <div class="deployment-step-actions">
                     <span id="deploymentModelStatus" class="deployment-component-status idle"><i></i>未启动</span>
                     <span class="deployment-connection-actions">
-                      <button id="prepareDeploymentModel" class="primary" type="button" disabled>启动模型</button>
-                      <button id="closeDeploymentModel" type="button" disabled>关闭</button>
+                      <button id="prepareDeploymentModel" class="primary" type="button" disabled data-i18n="deployStartModel">启动模型</button>
+                      <button id="closeDeploymentModel" type="button" disabled data-i18n="close">关闭</button>
                     </span>
                   </div>
                   <small id="deploymentModelDetail" class="deployment-status-detail"></small>
+                  <div class="deployment-preflight">
+                    <div>
+                      <button id="deploymentDoctor" type="button" disabled data-i18n="deployDoctor">连接预检</button>
+                      <small id="deploymentDoctorHint" role="status" data-i18n="deployDoctorHint">检查两端环境，不启动服务</small>
+                    </div>
+                    <details id="deploymentDoctorResult" hidden>
+                      <summary></summary>
+                      <ul></ul>
+                    </details>
+                  </div>
                 </div>
               </section>
-              <section class="deployment-operation-step">
-                <div class="deployment-step-number">3</div>
+              <section class="deployment-operation-step" data-group="connect">
                 <div class="deployment-step-body">
-                  <label for="deploymentTaskPrompt">任务 Prompt</label>
-                  <input id="deploymentTaskPrompt" list="deploymentTaskPromptOptions" placeholder="从配置列表选择或直接输入" autocomplete="off">
+                  <label for="deploymentTaskPrompt" data-i18n="deployTask">任务 Prompt</label>
+                  <input id="deploymentTaskPrompt" list="deploymentTaskPromptOptions" data-i18n-placeholder="deployPromptInput" placeholder="从配置列表选择或直接输入" autocomplete="off">
                   <datalist id="deploymentTaskPromptOptions"></datalist>
                   <div class="deployment-prompt-actions">
-                    <small id="deploymentPromptHint">等待载入 Prompt 列表</small>
-                    <button id="applyDeploymentPrompt" type="button" disabled>切换 Prompt</button>
+                    <small id="deploymentPromptHint" data-i18n="deployWaitPrompts">等待载入 Prompt 列表</small>
+                    <button id="applyDeploymentPrompt" type="button" disabled data-i18n="deployChangeTask">切换 Prompt</button>
                   </div>
                 </div>
               </section>
-              <section class="deployment-operation-step">
-                <div class="deployment-step-number">4</div>
+              <section class="deployment-operation-step hidden" data-group="control">
                 <div class="deployment-step-body">
-                  <span class="deployment-step-label">动作调度</span>
+                  <span class="deployment-step-label" data-i18n="deploySchedule">动作调度</span>
                   <div class="deployment-scheduler-grid">
-                    <label><span>推理</span><select id="deploymentInferenceMode"><option value="synchronous">同步</option><option value="asynchronous">异步</option></select></label>
-                    <label><span>采用步数</span><input id="deploymentActionSteps" type="number" min="1" step="1"></label>
-                    <label id="deploymentPrefetchField"><span>预取点</span><input id="deploymentRequestAfterSteps" value="auto" placeholder="auto 或步数"></label>
+                    <label><span data-i18n="deployInference">推理</span><select id="deploymentInferenceMode"><option value="synchronous" data-i18n="deployModeSync">同步</option><option value="asynchronous" data-i18n="deployModeAsync">异步</option></select></label>
+                    <label><span data-i18n="deploySteps">采用步数</span><input id="deploymentActionSteps" type="number" min="1" step="1"></label>
+                    <label id="deploymentPrefetchField"><span data-i18n="deployPrefetch">预取点</span><input id="deploymentRequestAfterSteps" value="auto" placeholder="auto 或步数"></label>
                   </div>
                   <div class="deployment-prompt-actions">
-                    <small id="deploymentSchedulerHint">等待模型动作长度</small>
-                    <button id="applyDeploymentScheduler" type="button" disabled>应用</button>
+                    <small id="deploymentSchedulerHint" data-i18n="deployWaitHorizon">等待模型动作长度</small>
+                    <button id="applyDeploymentScheduler" type="button" disabled data-i18n="deployApply">应用</button>
                   </div>
                 </div>
               </section>
-              <section class="deployment-operation-step">
-                <div class="deployment-step-number">5</div>
+              <section class="deployment-operation-step hidden" data-group="control">
                 <div class="deployment-step-body">
-                  <span class="deployment-step-label">实验位姿</span>
-                  <input id="deploymentPoseName" placeholder="位姿名称（可留空自动命名）" maxlength="100" autocomplete="off">
+                  <span class="deployment-step-label" data-i18n="deployPoses">实验位姿</span>
+                  <input id="deploymentPoseName" data-i18n-placeholder="deployPoseName" placeholder="位姿名称（可留空自动命名）" maxlength="100" autocomplete="off">
                   <div class="deployment-pose-row">
-                    <select id="deploymentPoseSelect" aria-label="已记录位姿"><option value="">暂无记录位姿</option></select>
-                    <button id="recordDeploymentPose" type="button" disabled>记录当前</button>
+                    <select id="deploymentPoseSelect" aria-label="已记录位姿"><option value="" data-i18n="deployNoRecordedPose">暂无记录位姿</option></select>
+                    <button id="recordDeploymentPose" type="button" disabled data-i18n="deployCapture">记录当前</button>
                   </div>
                   <div class="deployment-pose-actions">
-                    <button id="moveDeploymentPose" type="button" disabled>一键回位</button>
-                    <button id="deleteDeploymentPose" type="button" disabled>删除记录</button>
+                    <button id="moveDeploymentPose" type="button" disabled data-i18n="deployMove">一键回位</button>
+                    <button id="deleteDeploymentPose" type="button" disabled data-i18n="deployDeletePose">删除记录</button>
                   </div>
-                  <small id="deploymentPoseHint" class="deployment-status-detail">连接后可记录</small>
+                  <small id="deploymentPoseHint" class="deployment-status-detail" data-i18n="deployPoseNotReady">连接后可记录</small>
                 </div>
               </section>
-              <section class="deployment-operation-step deployment-run-step">
-                <div class="deployment-step-number">6</div>
+              <section class="deployment-operation-step hidden" data-group="offline">
                 <div class="deployment-step-body">
                   <span class="deployment-step-label" data-i18n="deployOfflineTitle">离线评测</span>
                   <input id="deploymentOfflineDataset" data-i18n-placeholder="deployOfflineDatasetPlaceholder" placeholder="数据集绝对路径" autocomplete="off" spellcheck="false">
@@ -317,21 +337,6 @@
                       <button id="runDeploymentOfflineEvaluation" class="primary" type="button" disabled data-i18n="deployOfflineRun">运行对比</button>
                     </div>
                   </div>
-                </div>
-              </section>
-              <section class="deployment-operation-step deployment-run-step">
-                <div class="deployment-step-number">7</div>
-                <div class="deployment-step-body">
-                  <span class="deployment-step-label">真机评测</span>
-                  <div class="deployment-run-actions">
-                    <button id="startLiveDeployment" class="primary deploy-launch" disabled>开始评测</button>
-                    <button id="stopLiveDeployment" disabled>暂停评测</button>
-                  </div>
-                  <label class="deployment-record-option">
-                    <input id="deploymentRecordLive" type="checkbox">
-                    <span>录制主视角头部相机（自动保存到 outputs/deployment-recordings）</span>
-                  </label>
-                  <small id="deploymentRecordingStatus" class="deployment-record-status">未录制</small>
                 </div>
               </section>
             </div>
@@ -357,12 +362,25 @@
               </details>
             </details>
           </div>
+          <section class="deployment-evaluation">
+            <div class="deployment-record-row">
+              <label class="deployment-record-option">
+                <input id="deploymentRecordLive" type="checkbox">
+                <span data-i18n="recordHead">录制头部相机</span>
+              </label>
+              <small id="deploymentRecordingStatus" class="deployment-record-status" data-i18n="deployRecordingIdle">未录制</small>
+            </div>
+            <div class="deployment-run-actions">
+              <button id="startLiveDeployment" class="primary deploy-launch" disabled data-i18n="deployStartDryRun">启动 Dry Run</button>
+              <button id="stopLiveDeployment" disabled data-i18n="deployPause">暂停评测</button>
+            </div>
+          </section>
           <div id="splitDeploymentLog" class="splitter splitter-row deployment-log-splitter" role="separator" aria-orientation="horizontal" tabindex="0" title="拖动调整日志高度 · 双击复位"></div>
           <section class="deployment-log-panel" aria-label="执行日志">
             <div class="deployment-log-head">
-              <span class="deployment-log-title"><i></i><strong>执行日志</strong></span>
+              <span class="deployment-log-title"><i></i><strong data-i18n="deployLogs">执行日志</strong></span>
               <select id="deploymentLogSource" aria-label="日志来源">
-                <option value="orchestration">编排</option>
+                <option value="orchestration" data-i18n="deployOrchestration">编排</option>
                 <option value="client">Client</option>
                 <option value="model">Model</option>
                 <option value="tunnel">Tunnel</option>
@@ -370,17 +388,18 @@
               </select>
             </div>
             <div class="deployment-log-tools">
-              <input id="deploymentLogFilter" type="search" placeholder="筛选日志" autocomplete="off">
-              <button id="clearDeploymentLogView" type="button" title="仅清空当前显示，不影响运行日志">清空</button>
+              <input id="deploymentLogFilter" type="search" data-i18n-placeholder="deployFindLogs" placeholder="筛选日志" autocomplete="off">
+              <button id="clearDeploymentLogView" type="button" title="仅清空当前显示，不影响运行日志" data-i18n="clearLog">清空</button>
             </div>
-            <div id="deploymentExecutionLog" class="deployment-log-lines" role="log" aria-live="polite"><div class="deployment-log-empty">等待部署启动…</div></div>
+            <div id="deploymentExecutionLog" class="deployment-log-lines" role="log" aria-live="polite"><div class="deployment-log-empty" data-i18n="waitingForDeployment">等待部署启动…</div></div>
           </section>
         </aside>
         <div id="splitDeploymentSidebar" class="splitter splitter-col deployment-splitter" role="separator" aria-orientation="vertical" tabindex="0" title="拖动调整部署操作栏宽度 · 双击复位"></div>
         <section class="deployment-result-pane" aria-label="真机与模型观测">
           <div class="deployment-observation-head">
-            <div class="deployment-pane-title"><strong>真机与模型观测</strong><small id="deploymentResultHint" data-i18n="deployReady">等待操作</small></div>
+            <div class="deployment-pane-title"><strong data-i18n="deployMonitor">真机与模型观测</strong><small id="deploymentResultHint" data-i18n="deployReady">等待操作</small></div>
           </div>
+          <div id="deploymentError" class="deployment-error hidden" role="alert"></div>
           <div class="deployment-observation-stage">
             <div id="deploymentOfflineResult" class="deployment-offline-result hidden">
               <div class="deployment-offline-result-head">
@@ -426,11 +445,13 @@
             </div>
             <div id="deploymentModelIoPlaceholder" class="deployment-observation-placeholder">
               <span class="deployment-observation-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-              <strong>等待本体观测</strong>
+              <strong data-i18n="deployWaitingRobotObservation">等待本体观测</strong>
+              <p data-i18n="deployMonitorHint">连接本体查看实时画面，或载入数据集离线回放。</p>
+              <button id="showOfflineEvaluation" data-i18n="deployOfflineTitle">离线评测</button>
             </div>
             <div id="deploymentModelIo" class="deployment-model-io hidden">
               <section class="deployment-io-section">
-                <div class="deployment-io-heading"><strong>实时画面</strong><small id="deploymentLivePreviewMeta">等待本体观测</small></div>
+                <div class="deployment-io-heading"><strong data-i18n="deployCameraFeed">实时画面</strong><small id="deploymentLivePreviewMeta">等待本体观测</small></div>
                 <div id="deploymentCameraGrid" class="deployment-camera-grid"></div>
               </section>
               <section id="deploymentModelOutputSection" class="deployment-io-section">
@@ -446,9 +467,9 @@
                         <span><i class="measured"></i><span data-i18n="deployMeasuredState">实测状态 · 近 10s</span></span>
                         <span><i class="predicted"></i><span data-i18n="deployPredictedAction">模型输出 · 未来</span></span>
                       </div>
-                      <select id="deploymentTrajectoryScale" aria-label="轨迹量程">
-                        <option value="shared" selected>真实物理量程</option>
-                        <option value="per">相对变化（放大）</option>
+                      <select id="deploymentTrajectoryScale" data-i18n-aria="deployScale" aria-label="轨迹量程">
+                        <option value="shared" selected data-i18n="deploySharedScale">真实物理量程</option>
+                        <option value="per" data-i18n="deployRelativeScale">相对变化（放大）</option>
                       </select>
                     </div>
                     <div id="deploymentTrajectoryGroups" class="deployment-trajectory-groups"></div>
@@ -461,23 +482,13 @@
               </section>
             </div>
           </div>
-          <div class="deployment-runtime-details" hidden>
-            <details class="deployment-runtime-log">
-              <summary>运行日志</summary>
-              <pre id="deploymentResult">—</pre>
-            </details>
-            <details class="deployment-hosts-section">
-              <summary>部署主机</summary>
-              <div id="deploymentHosts" class="deployment-hosts"><div class="muted">当前 Recipe 没有部署主机</div></div>
-            </details>
-          </div>
         </section>
       </div>
     </section>
   </main>
 
   <div id="busy" class="busy hidden"><div class="busy-card"><span class="spinner"></span><strong id="busyTitle" data-i18n="busyDefault">处理中…</strong><p id="busyText"></p></div></div>
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" role="status" class="toast hidden"></div>
 
   <div id="autoFilterDialog" class="modal hidden">
     <section class="modal-card qc-report-card" role="dialog" aria-modal="true" aria-labelledby="autoFilterDialogTitle">
@@ -691,6 +702,10 @@
 
   <!--I18N_INLINE-->
   <script src="/utils.js"></script>
+  <script src="/browser.js"></script>
+  <script src="/review.js"></script>
+  <script src="/operations.js"></script>
+  <script src="/qc.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

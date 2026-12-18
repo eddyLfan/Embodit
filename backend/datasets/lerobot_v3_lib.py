@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Backend for the VS Code LeRobot v3 dataset filter.
+"""Inspect LeRobot v3 metadata and export native subsets.
 
 The backend deliberately never transcodes video. A filtered dataset rewrites
 Parquet metadata/data while hard-linking or copying only referenced source MP4
@@ -16,7 +16,6 @@ import os
 import re
 import shutil
 import sys
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -26,9 +25,12 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 if __package__:
-    from .path_safety import resolve_inside, validate_camera_key
+    from .path_safety import invalid_windows_component, resolve_inside, staging_directory, validate_camera_key
 else:  # Support direct ``python lerobot_v3_lib.py ...`` execution.
-    from path_safety import resolve_inside, validate_camera_key
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from path_safety import invalid_windows_component, resolve_inside, staging_directory, validate_camera_key
+
+from compat import replace_file
 
 
 VIDEO_COLUMN = re.compile(r"^videos/(.+)/(chunk_index|file_index|from_timestamp|to_timestamp)$")
@@ -40,9 +42,9 @@ def _validate_relative_path(value: str, *, what: str) -> str:
     path = Path(value)
     if (
         not value
-        or path.is_absolute()
+        or path.anchor
         or "\\" in value
-        or any(part in {".", ".."} for part in path.parts)
+        or any(part in {".", ".."} or invalid_windows_component(part) for part in path.parts)
         or any(ord(char) < 32 for char in value)
     ):
         raise ValueError(f"{what} 必须是安全的相对路径：{value!r}")
@@ -96,13 +98,33 @@ def validate_dataset(root: Path) -> dict[str, Any]:
     return info
 
 
+SHARD_COLUMNS = ("episode_index", "data/chunk_index", "data/file_index")
+
+
+def read_episode_summary(info: dict[str, Any], *, index_only: bool = False) -> pa.Table:
+    """Read only the metadata needed for browsing and locating data shards."""
+    files = info["_episode_files"]
+    names = pq.read_schema(files[0]).names
+    columns = [name for name in names if name in SHARD_COLUMNS]
+    if not index_only:
+        columns.extend(
+            name for name in names
+            if name in {"length", "platform_episode_id", "tasks"}
+            or VIDEO_COLUMN.match(name)
+            or (name.startswith("stats/") and ".is_intervene/max" in name)
+        )
+    return pq.read_table(files, columns=columns)
+
+
 def inspect_dataset(root: Path) -> dict[str, Any]:
     info = validate_dataset(root)
-    root = info.pop("_root")
-    episode_files = info.pop("_episode_files")
-    info.pop("_data_files")
-    episodes_table = pq.read_table(episode_files)
+    return inspect_episodes(info, read_episode_summary(info))
+
+
+def inspect_episodes(info: dict[str, Any], episodes_table: pa.Table) -> dict[str, Any]:
+    root = info["_root"]
     video_keys = discover_video_keys(episodes_table.column_names)
+    video_paths: dict[tuple[str, int, int], str] = {}
     fps = float(info.get("fps") or 0)
     episodes: list[dict[str, Any]] = []
 
@@ -114,10 +136,13 @@ def inspect_dataset(root: Path) -> dict[str, Any]:
             file_index = int(row[f"videos/{key}/file_index"])
             start = float(row[f"videos/{key}/from_timestamp"])
             end = float(row[f"videos/{key}/to_timestamp"])
-            relative = format_video_path(info["video_path"], key, chunk, file_index)
-            resolve_inside(root, root / relative, what="video shard")
+            shard = (key, chunk, file_index)
+            if shard not in video_paths:
+                relative = format_video_path(info["video_path"], key, chunk, file_index)
+                resolve_inside(root, root / relative, what="video shard")
+                video_paths[shard] = relative
             videos[key] = {
-                "path": relative,
+                "path": video_paths[shard],
                 "fromTimestamp": start,
                 "toTimestamp": end,
             }
@@ -158,6 +183,11 @@ def inspect_dataset(root: Path) -> dict[str, Any]:
 
 
 def create_dataset(source: Path, output: Path, selection_path: Path, media_mode: str) -> dict[str, Any]:
+    requested = json.loads(selection_path.read_text(encoding="utf-8")).get("episodes", [])
+    return create_subset(source, output, requested, media_mode)
+
+
+def create_subset(source: Path, output: Path, requested: Iterable[int], media_mode: str) -> dict[str, Any]:
     info = validate_dataset(source)
     source = info.pop("_root")
     episode_files = info.pop("_episode_files")
@@ -168,16 +198,14 @@ def create_dataset(source: Path, output: Path, selection_path: Path, media_mode:
     if output == source or source in output.parents:
         raise ValueError("目标目录不能是源数据集本身，也不能位于源数据集内部")
 
-    requested = json.loads(selection_path.read_text(encoding="utf-8")).get("episodes", [])
     selected = sorted({int(index) for index in requested})
     if not selected:
         raise ValueError("没有选择任何 episode")
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.building-", dir=output.parent))
+    temporary = staging_directory(output)
     try:
         result = build_dataset(source, temporary, info, episode_files, data_files, selected, media_mode)
-        os.replace(temporary, output)
+        replace_file(temporary, output)
         result["output"] = str(output)
         return result
     except BaseException:

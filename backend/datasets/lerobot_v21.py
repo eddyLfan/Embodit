@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,9 +13,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from compat import replace_file
+
 from . import media
 from .base import DatasetAdapter, DatasetWriter
-from .path_safety import resolve_inside, validate_camera_key
+from .path_safety import resolve_inside, staging_directory, validate_camera_key
 from .view import FORMAT_LEROBOT_V21, CameraRef, DatasetView, EpisodeView
 
 
@@ -134,7 +135,7 @@ class LeRobotV21Adapter(DatasetAdapter):
             for key in video_keys:
                 found = video_index.get((key, idx))
                 if found is not None:
-                    rel = str(found.relative_to(self.path))
+                    rel = found.relative_to(self.path).as_posix()
                     cameras[key] = CameraRef(
                         key=key,
                         kind="video",
@@ -216,7 +217,7 @@ class LeRobotV21Adapter(DatasetAdapter):
         selected = sorted({int(i) for i in episode_indices})
         if not selected:
             raise ValueError("没有选择任何 episode")
-        temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.building-", dir=output.parent))
+        temporary = staging_directory(output)
         try:
             (temporary / "meta").mkdir(parents=True)
             (temporary / "data" / "chunk-000").mkdir(parents=True)
@@ -341,7 +342,7 @@ class LeRobotV21Adapter(DatasetAdapter):
             (temporary / "selection_manifest.json").write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
-            os.replace(temporary, output)
+            replace_file(temporary, output)
             return {
                 "output": str(output),
                 "totalEpisodes": len(selected),
@@ -374,7 +375,7 @@ class LeRobotV21Writer(DatasetWriter):
         mapping = mapping or {}
         fps = float(meta.get("fps") or mapping.get("fps") or 30.0)
         media_mode = str(mapping.get("media_mode") or "hardlink")
-        temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.building-", dir=output.parent))
+        temporary = staging_directory(output)
         try:
             data_dir = temporary / "data" / "chunk-000"
             data_dir.mkdir(parents=True)
@@ -485,7 +486,7 @@ class LeRobotV21Writer(DatasetWriter):
             with (temporary / "meta" / "tasks.jsonl").open("w", encoding="utf-8") as handle:
                 for idx, task in enumerate(sorted(all_tasks)):
                     handle.write(json.dumps({"task_index": idx, "task": task}, ensure_ascii=False) + "\n")
-            os.replace(temporary, output)
+            replace_file(temporary, output)
             return {
                 "output": str(output),
                 "totalEpisodes": len(episode_rows),

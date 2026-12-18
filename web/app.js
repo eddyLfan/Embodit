@@ -10,9 +10,9 @@
     history.replaceState(null, '', `${location.pathname}${query ? `?${query}` : ''}`);
   }
   const state = {
-    browseRoot: '', currentFolder: '', parentFolder: null,
-    dataset: null, episodeByIndex: new Map(), states: {}, quarantineReasons: {}, quarantineReasonOptions: [], filtered: [], currentEpisode: null,
-    playing: false, animationFrame: null, progressPath: '',
+    browseRoot: '', currentFolder: '', paths: window.EmbodyUtils.serverPaths('posix'),
+    dataset: null, episodeByIndex: new Map(), states: {}, quarantineReasons: {}, quarantineReasonOptions: [], review: null, currentEpisode: null, lastEdit: null,
+    playing: false, animationFrame: null, playbackId: 0, playbackStart: 0, progressPath: '',
     timelineDragging: false, resumeAfterSeek: false, seekSequence: 0,
     previewSeekTimer: null, pendingSeekSeconds: 0,
     autoFilterPollTimer: null, autoFilterJobId: null,
@@ -29,7 +29,7 @@
     qcPlaybackToken: 0,
     qcStartedJobId: null,
     qcCurrentJob: null,
-    qcLoadedScanId: null,
+    qcLoadedScanId: null, qcGeneration: 0,
     episodeReady: false, requiredBufferSeconds: 2,
     pendingAutoPlay: false,
     trajectory: null, trajectoryEpisode: null,
@@ -44,13 +44,12 @@
     primaryLayer: 'data',
     exportContext: null,
     deploymentSessionId: null,
-    deploymentRuntimeKind: null,
     deploymentTimer: null,
     deploymentPreviewTimer: null,
-    deploymentPollGeneration: 0,
+    deploymentPollGeneration: 0, pollFailures: 0, startingLive: false,
     deploymentSnapshot: null,
     deploymentRobotConnected: false,
-    deploymentConfigsReady: false,
+    deploymentConfigsReady: false, deploymentOptionsReady: false,
     deploymentConfigCache: { robot: new Map(), model: new Map() },
     deploymentTrajectoryGroup: 'left',
     deploymentLiveStateHistory: [],
@@ -87,7 +86,7 @@
   const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
   // Shared DOM-free helpers live in utils.js (window.EmbodyUtils).
-  const { escapeHtml, escapeAttr, formatTime, downsampleSeries, mediaIdentity } = window.EmbodyUtils;
+  const { escapeHtml, escapeAttr, formatTime, downsampleSeries, mediaIdentity, latestRequest } = window.EmbodyUtils;
 
   const t = (key, vars) => (window.EmbodyI18n ? window.EmbodyI18n.t(key, vars) : key);
 
@@ -96,7 +95,12 @@
     const response = await fetch(url, {
       ...options,
       headers: { 'Content-Type': 'application/json', 'X-LeRobot-Token': token, ...(options.headers || {}) }
+    }).catch(error => {
+      if (!options.signal?.aborted) serverStatus('serverUnavailable');
+      throw error;
     });
+    if (response.ok) serverStatus('serverConnected');
+    else if (response.status === 401 || response.status >= 500) serverStatus('serverUnavailable');
     if (!response.ok) {
       let message = `${response.status} ${response.statusText}`;
       try { message = (await response.json()).detail || message; } catch {}
@@ -148,43 +152,80 @@
     document.addEventListener('click', hide, true);
   }
 
-  async function initialize() {
-    bindChooser();
-    bindReview();
-    bindDeployment();
-    bindLanguage();
-    initTooltips();
-    window.EmbodyI18n?.applyStaticI18n();
+  const services = { $, $$, t, api, state, showToast };
+  const operations = window.createDataOperations({ ...services, getState });
+  const {
+    statusLabel, exportDecisionCounts, refreshConvertJobs, openExportDialog, closeExportDialog,
+    openConvertDialog, closeConvertDialog, openMergeDialog, closeMergeDialog,
+  } = operations;
+  const qcWorkspace = window.createQcWorkspace({
+    ...services, statusLabel, stateLabel, applyWorkspaceMode, renderEpisodeList, renderEpisodeHeader,
+    currentEpisode, selectEpisode, playAll, pauseAll, seekAll, openExportDialog,
+  });
+  const {
+    resetQcVisualization, loadLatestQcVisualization, loadQcEpisodeOverview,
+    loadQcInlineEvidence, renderQcInlineEvidence, closeAutoFilterDialog,
+  } = qcWorkspace;
+
+  const browser = window.EmbodyBrowser.createBrowser({
+    $, t, api, openDataset, convert: openConvertDialog, reconnect: connectData,
+    onPath: path => { state.currentFolder = path; },
+    onError: error => showToast(error.message, true),
+  });
+
+  function serverStatus(key) {
+    const status = $('#serverStatus');
+    if (status.title === t(key)) return;
+    status.classList.remove('pending');
+    status.classList.toggle('offline', key === 'serverUnavailable');
+    status.querySelector('span').dataset.i18n = key;
+    status.querySelector('span').textContent = t(key);
+    status.title = t(key);
+  }
+
+  let dataStarted = false;
+  async function connectData() {
+    dataStarted = true;
     try {
       const health = await api('/api/health');
       state.quarantineReasonOptions = normalizeQuarantineReasonOptions(health.review?.quarantineReasons);
       renderQuarantineReasonOptions();
-      if (health.review?.configError) {
-        showToast(t('reviewConfigError', { msg: health.review.configError }), true);
-      }
+      if (health.review?.configError) showToast(t('reviewConfigError', { msg: health.review.configError }), true);
       state.browseRoot = health.browseRoot;
+      state.paths = window.EmbodyUtils.serverPaths(health.pathStyle);
+      browser.setDrives(health.drives || []);
       $('#pathInput').value = health.browseRoot;
-      await browse(health.browseRoot);
+      await browser.browse(health.browseRoot);
     } catch (error) {
-      showToast(error.message, true);
-      $('#folderList').innerHTML = `<div class="empty error">${escapeHtml(t('cannotConnect', { msg: error.message }))}</div>`;
+      $('#folderList').innerHTML = `<div class="empty error">${escapeHtml(t('cannotConnect', { msg: error.message }))}
+        <button data-retry="true">${escapeHtml(t('folderRetry'))}</button></div>`;
     }
-    try {
-      await refreshConvertJobs();
-    } catch {}
-    const preferredLayer = location.hash === '#deploy'
-      ? 'deploy'
-      : (localStorage.getItem('embodit-primary-layer') || 'data');
-    if (preferredLayer === 'deploy') await openDeploymentWorkspace();
-    else activatePrimaryLayer('data');
+    refreshConvertJobs().catch(() => {});
+  }
+
+  function initialize() {
+    browser.bind();
+    operations.bind();
+    qcWorkspace.bind();
+    bindReview();
+    bindDeployment();
+    bindLanguage();
+    initTooltips();
+    let deploy = location.hash === '#deploy';
+    try { deploy ||= localStorage.getItem('embodit-primary-layer') === 'deploy'; } catch {}
+    if (deploy) openDeploymentWorkspace();
+    else openDataWorkspace();
   }
 
   function bindDeployment() {
     $('#openDataWorkspace')?.addEventListener('click', openDataWorkspace);
     $('#openDeployment')?.addEventListener('click', openDeploymentWorkspace);
-    $('#deploymentRobotSelect')?.addEventListener('change', () => loadSelectedDeploymentConfigs().catch((error) => setDeploymentResult({ error: error.message }, t('deployFailed'), true)));
-    $('#deploymentModelSelect')?.addEventListener('change', () => loadSelectedDeploymentModel().catch((error) => setDeploymentResult({ error: error.message }, t('deployFailed'), true)));
+    for (const id of ['#deploymentRobotSelect', '#deploymentModelSelect']) {
+      $(id).addEventListener('change', () => loadSelectedDeploymentConfigs()
+        .catch(error => setDeploymentResult({ error: error.message }, t('deployFailed'), true)));
+    }
     $('#deploymentTaskPrompt')?.addEventListener('input', onDeploymentPromptInput);
+    $('#deploymentDoctor').addEventListener('click', checkDeploymentHosts);
     $('#checkDeploymentRobot')?.addEventListener('click', checkDeploymentRobotConnection);
     $('#prepareDeploymentModel')?.addEventListener('click', prepareDeploymentModel);
     $('#disconnectDeploymentRobot')?.addEventListener('click', disconnectDeploymentRobot);
@@ -205,6 +246,7 @@
     $('#deleteDeploymentPose')?.addEventListener('click', deleteDeploymentPose);
     $('#deploymentPoseSelect')?.addEventListener('change', syncDeploymentPoseButtons);
     $('#deploymentLogSource')?.addEventListener('change', () => {
+      state.logRenderKey = null;
       state.deploymentLogRows = [];
       refreshDeploymentExecutionLog(true);
     });
@@ -217,6 +259,7 @@
       } else {
         state.deploymentLogClearMarkers[source] = state.deploymentLogRows.at(-1)?.message || null;
       }
+      state.logRenderKey = null;
       state.deploymentLogRows = [];
       const output = $('#deploymentExecutionLog');
       if (output) output.innerHTML = `<div class="deployment-log-empty">${escapeHtml(t('deployLogsCleared'))}</div>`;
@@ -255,7 +298,32 @@
       renderDeploymentOfflineReplayTrajectory();
     });
     $('#deploymentOfflineReplayGroups')?.addEventListener('click', onDeploymentOfflineReplayGroup);
+    $('#refreshDeployment').addEventListener('click', openDeploymentWorkspace);
+    $('#showOfflineEvaluation').addEventListener('click', () => {
+      showDeploymentPanel('offline');
+      $('#deploymentOfflineDataset').focus();
+    });
+    $$('.deployment-sidebar-head [data-panel]').forEach(button => {
+      button.addEventListener('click', () => showDeploymentPanel(button.dataset.panel));
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        state.pendingAutoPlay = false;
+        pauseAll();
+        if (state.deploymentOfflineReplayPlaying) pauseDeploymentOfflineReplay();
+      }
+    });
     window.addEventListener('resize', scheduleDeploymentResize);
+  }
+
+  function showDeploymentPanel(panel) {
+    $$('.deployment-sidebar-head [data-panel]').forEach(button => {
+      button.setAttribute('aria-pressed', String(button.dataset.panel === panel));
+    });
+    $$('.deployment-operation-step[data-group]').forEach(section => {
+      section.classList.toggle('hidden', section.dataset.group !== panel);
+    });
+    $('.deployment-config-scroll').scrollTop = 0;
   }
 
   function scheduleDeploymentResize() {
@@ -304,40 +372,83 @@
   }
 
   function openDataWorkspace() {
+    restoreSession.cancel();
+    resetHostCheck();
+    if (!state.deploymentSessionId) configReads.cancel();
+    $('#refreshDeployment').disabled = false;
     stopDeploymentPolling();
     activatePrimaryLayer('data');
+    if (!dataStarted) connectData();
     requestAnimationFrame(() => {
       try { drawTrajectory(state.trajectory, Number($('#timeline')?.value) || 0); } catch {}
     });
   }
 
+  const restoreSession = latestRequest();
+  const configReads = latestRequest();
+
+  function sessionActive(snapshot) {
+    return snapshot && (!['stopped', 'disconnected', 'fault'].includes(snapshot.state)
+      || Object.values(snapshot.components || {}).some(component => component?.active));
+  }
+
+  function releaseSession() {
+    stopDeploymentPolling();
+    state.deploymentSessionId = null;
+    state.deploymentSnapshot = null;
+    state.pollFailures = 0;
+    state.deploymentRobotConnected = false;
+    resetDeploymentRuntimeViews();
+    renderDeploymentPoses([]);
+    syncDeploymentButtons(false);
+    setDeploymentComponentStatus('#deploymentRobotStatus', 'idle', t('deployConnectionUnchecked'));
+    setDeploymentComponentStatus('#deploymentModelStatus', 'idle', t('deployNotStarted'));
+  }
+
   async function openDeploymentWorkspace() {
-    try { pauseAll(); } catch {}
+    pauseAll();
     activatePrimaryLayer('deploy');
-    if (state.dataset?.path && !$('#deploymentOfflineDataset')?.value.trim()) {
+    if (state.dataset?.path && !$('#deploymentOfflineDataset').value.trim()) {
       $('#deploymentOfflineDataset').value = state.dataset.path;
     }
-    try { await refreshDeploymentOptions(); } catch (error) {
-      setDeploymentResult({ error: error.message }, t('deployLoadConfigsFailed'), true);
+    if (state.deploymentSessionId) {
+      startDeploymentPolling(true);
+      return;
     }
+    resetHostCheck();
+    const request = restoreSession.start();
+    configReads.cancel();
+    state.deploymentOptionsReady = false;
+    state.deploymentConfigsReady = false;
+    syncDeploymentButtons(false);
+    setDeploymentState('disconnected');
+    const refresh = $('#refreshDeployment');
+    refresh.disabled = true;
     try {
-      const orchestrations = await api('/api/deploy/orchestrations');
-      const activeRecipe = (orchestrations.orchestrations || []).find((item) => !['stopped', 'fault'].includes(item.state));
-      if (activeRecipe) {
-        const modelSelect = $('#deploymentModelSelect');
-        if (activeRecipe.modelConfigId && modelSelect
-          && [...modelSelect.options].some((option) => option.value === activeRecipe.modelConfigId)) {
-          modelSelect.value = activeRecipe.modelConfigId;
-          await loadSelectedDeploymentConfigs();
-        }
-        state.deploymentSessionId = activeRecipe.orchestrationId;
-        state.deploymentRuntimeKind = 'recipe';
-        renderDeploymentSnapshot(activeRecipe);
-        startDeploymentPolling();
-        return;
+      // Restore the authoritative robot/model selection before enabling
+      // actions. A config load failure must not hide a running session.
+      const listed = await api('/api/deploy/orchestrations?activeOnly=true', { signal: request.signal });
+      if (!request.current() || state.deploymentSessionId) return;
+      const active = (listed.orchestrations || []).find(sessionActive);
+      try {
+        await refreshDeploymentOptions(active, request);
+      } catch (error) {
+        if (request.current()) setDeploymentResult({ error: error.message }, t('deployLoadConfigsFailed'), true);
       }
+      if (!request.current() || state.deploymentSessionId || !active) return;
+      state.deploymentSessionId = active.orchestrationId;
+      // The running task takes precedence over the profile defaults.
+      state.deploymentPromptPending = false;
+      const currentPrompt = active.modelIo?.input?.prompt;
+      if (currentPrompt || ['running', 'dry_run'].includes(active.state)) {
+        $('#deploymentTaskPrompt').value = currentPrompt || '';
+      }
+      renderDeploymentSnapshot(active);
+      startDeploymentPolling();
     } catch (error) {
-      console.error('Failed to restore active deployment session', error);
+      if (request.current()) setDeploymentResult({ error: error.message }, t('deployFailed'), true);
+    } finally {
+      if (request.current()) refresh.disabled = false;
     }
   }
 
@@ -371,8 +482,8 @@
     $('#deploymentName').value = `${robot.name} + ${model.name}`;
   }
 
-  async function composeDeploymentRecipe() {
-    const robot = JSON.parse(JSON.stringify(deploymentConfig('robot')));
+  async function composeDeploymentRecipe(signal) {
+    const robot = deploymentConfig('robot');
     const taskPrompt = $('#deploymentTaskPrompt')?.value.trim() || '';
     if (taskPrompt && robot.robot?.client) {
       robot.robot.client.config = { ...(robot.robot.client.config || {}), task_prompt: taskPrompt };
@@ -382,7 +493,7 @@
     const requestedId = $('#deploymentId').value.trim();
     const generatedId = `${robot.config_id}--${model.config_id}`;
     const result = await api('/api/deploy/compose', {
-      method: 'POST',
+      method: 'POST', signal,
       body: JSON.stringify({
         robot,
         model,
@@ -391,50 +502,54 @@
         name: $('#deploymentName').value.trim() || null,
       }),
     });
+    if (signal?.aborted) return;
     $('#deploymentId').value = result.recipe.deployment_id;
     $('#deploymentRecipe').value = JSON.stringify(result.recipe, null, 2);
-    renderDeploymentHosts(result.recipe);
     return result.recipe;
   }
 
-  async function refreshDeploymentComposition(showResult = false) {
+  async function refreshDeploymentComposition(showResult = false, signal) {
     try {
-      const recipe = await composeDeploymentRecipe();
+      const recipe = await composeDeploymentRecipe(signal);
       if (showResult) setDeploymentResult(recipe, t('deployRecipeComposed'));
       return recipe;
     } catch (error) {
+      if (signal?.aborted) return;
       $('#deploymentRecipe').value = '';
       if (showResult) setDeploymentResult({ error: error.message }, t('deployFailed'), true);
       throw error;
     }
   }
 
-  async function refreshDeploymentOptions() {
-    state.deploymentConfigsReady = false;
-    syncDeploymentButtons(Boolean(state.deploymentSessionId), state.deploymentSnapshot);
-    state.deploymentConfigCache.robot.clear();
-    state.deploymentConfigCache.model.clear();
+  async function refreshDeploymentOptions(active, request) {
+    state.deploymentConfigCache = { robot: new Map(), model: new Map() };
     const [robotResult, modelResult] = await Promise.all([
-      api('/api/deploy/configs/robot?source=project'),
-      api('/api/deploy/configs/model?source=project'),
+      api('/api/deploy/configs/robot?source=project', { signal: request.signal }),
+      api('/api/deploy/configs/model?source=project', { signal: request.signal }),
     ]);
+    if (!request.current() || state.deploymentSessionId) return;
     const metadata = {
       robot: (robotResult.configs || []).filter((item) => item.valid && item.source === 'project'),
       model: (modelResult.configs || []).filter((item) => item.valid && item.source === 'project'),
     };
     for (const kind of ['robot', 'model']) {
       const select = $(kind === 'robot' ? '#deploymentRobotSelect' : '#deploymentModelSelect');
-      const previous = select.value;
+      const previous = active?.[`${kind}ConfigId`] || select.value;
       select.innerHTML = metadata[kind].length
         ? metadata[kind].map((item) =>
           `<option value="${escapeAttr(item.configId)}">${escapeHtml(item.name)} · ${escapeHtml(item.configId)}</option>`
         ).join('')
         : `<option value="">${escapeHtml(t('deployNoLocalConfig', { kind: t(kind === 'robot' ? 'deployKindRobot' : 'deployKindModel') }))}</option>`;
-      select.value = metadata[kind].some((item) => item.configId === previous)
-        ? previous
-        : (metadata[kind][0]?.configId || '');
+      const matched = metadata[kind].some(item => item.configId === previous);
+      if (active?.[`${kind}ConfigId`] && !matched) {
+        select.add(new Option(previous, ''));
+        select.selectedIndex = select.options.length - 1;
+      } else {
+        select.value = matched ? previous : (metadata[kind][0]?.configId || '');
+      }
     }
-    if (!metadata.robot.length || !metadata.model.length) {
+    state.deploymentOptionsReady = true;
+    if (!$('#deploymentRobotSelect').value || !$('#deploymentModelSelect').value) {
       $('#deploymentRobotConfig').value = '';
       $('#deploymentModelConfig').value = '';
       $('#deploymentRecipe').value = '';
@@ -442,76 +557,72 @@
       $('#deploymentName').value = '';
       setDeploymentComponentStatus('#deploymentRobotStatus', 'idle', metadata.robot.length ? t('deployConnectionUnchecked') : t('deployNotConfigured'));
       setDeploymentComponentStatus('#deploymentModelStatus', 'idle', metadata.model.length ? t('deployNotStarted') : t('deployNotConfigured'));
-      const hint = t('deployLocalConfigHint');
-      $('#deploymentRobotDetail').textContent = hint;
-      $('#deploymentModelDetail').textContent = hint;
+      showDeploymentTargets();
+      $('#deploymentPromptHint').textContent = t('deployPromptCustom');
       syncDeploymentButtons(false);
       return;
     }
     await loadSelectedDeploymentConfigs();
   }
 
-  async function selectedDeploymentConfig(kind) {
+  async function selectedDeploymentConfig(kind, signal) {
     const select = $(kind === 'robot' ? '#deploymentRobotSelect' : '#deploymentModelSelect');
-    const id = select?.value;
-    if (!id) throw new Error(t('deployNoConfig', { kind: t(kind === 'robot' ? 'deployKindRobot' : 'deployKindModel') }));
-    if (state.deploymentConfigCache[kind].has(id)) return state.deploymentConfigCache[kind].get(id);
-    const result = await api(`/api/deploy/configs/${kind}/${encodeURIComponent(id)}?source=project`);
-    state.deploymentConfigCache[kind].set(id, result.config);
+    const id = select.value;
+    const cache = state.deploymentConfigCache[kind];
+    if (cache.has(id)) return cache.get(id);
+    const result = await api(`/api/deploy/configs/${kind}/${encodeURIComponent(id)}?source=project`, { signal });
+    cache.set(id, result.config);
     return result.config;
   }
 
-  async function loadSelectedDeploymentConfigs() {
-    if (state.deploymentSessionId) return;
-    state.deploymentConfigsReady = false;
-    syncDeploymentButtons(false);
-    if (!$('#deploymentRobotSelect')?.value || !$('#deploymentModelSelect')?.value) return;
-    if (state.deploymentOfflineReplay) closeDeploymentOfflineReplay();
-    if (state.deploymentOfflineResult) closeDeploymentOfflineResult();
-    const [robot, model] = await Promise.all([
-      selectedDeploymentConfig('robot'),
-      selectedDeploymentConfig('model'),
-    ]);
-    writeDeploymentConfig('robot', robot);
-    writeDeploymentConfig('model', model);
-    configureDeploymentPrompts(robot, model);
-    configureDeploymentScheduler(robot, model);
-    syncDeploymentCompositionIdentity();
-    await refreshDeploymentComposition(false);
-    setDeploymentResult({ modelConfigId: model.config_id }, t('deployReady'));
-    state.deploymentConfigsReady = true;
-    // A concurrent workspace/session refresh may have attached a live
-    // orchestration while config I/O was in flight. Never overwrite that
-    // authoritative runtime state with the idle config defaults below.
-    if (state.deploymentSessionId) {
-      if (state.deploymentSnapshot) renderDeploymentSnapshot(state.deploymentSnapshot);
-      else syncDeploymentButtons(true);
-      return;
-    }
-    setDeploymentComponentStatus('#deploymentRobotStatus', 'idle', t('deployConnectionUnchecked'));
-    setDeploymentComponentStatus('#deploymentModelStatus', 'idle', t('deployNotStarted'));
-    state.deploymentRobotConnected = false;
-    syncDeploymentButtons(false);
+  function showDeploymentTargets() {
+    const target = (kind) => {
+      const select = $(kind === 'robot' ? '#deploymentRobotSelect' : '#deploymentModelSelect');
+      const host = state.deploymentConfigCache[kind].get(select.value)?.host;
+      if (!host) return '';
+      return host.connection === 'local' ? t('deployLocalHost') : `SSH · ${host.address}:${host.port || 22}`;
+    };
+    $('#deploymentRobotDetail').textContent = state.deploymentConfigsReady ? target('robot') : t('deployLocalConfigHint');
+    $('#deploymentModelDetail').textContent = state.deploymentConfigsReady ? target('model') : '';
   }
 
-  async function loadSelectedDeploymentModel() {
-    if (!state.deploymentSessionId) {
-      await loadSelectedDeploymentConfigs();
-      return;
-    }
-    if (!$('#deploymentModelSelect')?.value) return;
+  async function loadSelectedDeploymentConfigs() {
+    resetHostCheck();
+    const request = configReads.start();
+    const session = state.deploymentSessionId;
+    const current = () => request.current() && session === state.deploymentSessionId;
     state.deploymentConfigsReady = false;
-    syncDeploymentButtons(true, state.deploymentSnapshot);
-    const model = await selectedDeploymentConfig('model');
-    const robot = deploymentConfig('robot');
-    writeDeploymentConfig('model', model);
-    configureDeploymentPrompts(robot, model);
-    configureDeploymentScheduler(robot, model);
-    syncDeploymentCompositionIdentity();
-    await refreshDeploymentComposition(false);
-    setDeploymentResult({ modelConfigId: model.config_id }, t('deployReady'));
-    state.deploymentConfigsReady = true;
-    syncDeploymentButtons(true, state.deploymentSnapshot);
+    syncDeploymentButtons(Boolean(session), state.deploymentSnapshot);
+    if (!$('#deploymentRobotSelect').value || !$('#deploymentModelSelect').value) return;
+    if (!session && state.deploymentOfflineReplay) closeDeploymentOfflineReplay();
+    if (!session && state.deploymentOfflineResult) closeDeploymentOfflineResult();
+    try {
+      const [robot, model] = await Promise.all([
+        selectedDeploymentConfig('robot', request.signal),
+        selectedDeploymentConfig('model', request.signal),
+      ]);
+      if (!current()) return;
+      writeDeploymentConfig('robot', robot);
+      writeDeploymentConfig('model', model);
+      configureDeploymentPrompts(robot, model);
+      configureDeploymentScheduler(robot, model);
+      syncDeploymentCompositionIdentity();
+      await refreshDeploymentComposition(false, request.signal);
+      if (!current()) return;
+      setDeploymentResult({ modelConfigId: model.config_id }, t('deployReady'));
+      state.deploymentConfigsReady = true;
+      // Only an idle workspace should show the profile defaults.
+      if (!session) {
+        showDeploymentTargets();
+        setDeploymentComponentStatus('#deploymentRobotStatus', 'idle', t('deployConnectionUnchecked'));
+        setDeploymentComponentStatus('#deploymentModelStatus', 'idle', t('deployNotStarted'));
+        state.deploymentRobotConnected = false;
+      }
+    } catch (error) {
+      if (current()) throw error;
+    } finally {
+      if (current()) syncDeploymentButtons(Boolean(session), state.deploymentSnapshot);
+    }
   }
 
   function configureDeploymentPrompts(robot, model = null) {
@@ -575,7 +686,7 @@
     const select = $('#deploymentOfflineEpisode');
     if (!select) return;
     const episodes = metadata?.episodes || [];
-    const previous = Number(select.value);
+    const previous = select.value === '' ? null : Number(select.value);
     select.innerHTML = episodes.length ? episodes.map((episode) => {
       const task = (episode.tasks || [])[0];
       const label = t('deployOfflineEpisodeOption', {
@@ -585,9 +696,8 @@
       });
       return `<option value="${Number(episode.episodeIndex)}">${escapeHtml(label)}</option>`;
     }).join('') : `<option value="">${escapeHtml(t('deployOfflineNoEpisodes'))}</option>`;
-    const preferred = episodes.some((episode) => Number(episode.episodeIndex) === previous)
-      ? previous
-      : Number(state.currentEpisode);
+    const preferred = episodes.some(episode => episode.episodeIndex === previous)
+      ? previous : state.dataset?.path === deploymentOfflineDatasetPath() ? state.currentEpisode : null;
     if (episodes.some((episode) => Number(episode.episodeIndex) === preferred)) {
       select.value = String(preferred);
     }
@@ -975,7 +1085,7 @@
     const stop = $('#deploymentOfflineReplayRobotStop');
     const close = $('#closeDeploymentOfflineReplay');
     if (start) {
-      start.disabled = !replay?.series?.action || !robotReady || running;
+      start.disabled = state.pollFailures > 0 || !replay?.series?.action || !robotReady || running;
       start.classList.toggle('hidden', running);
     }
     if (stop) {
@@ -1023,7 +1133,7 @@
 
   async function startDeploymentHardwareReplay() {
     const replay = state.deploymentOfflineReplay;
-    if (!replay || !state.deploymentSessionId || !replay.series.action) return;
+    if (state.pollFailures || !replay || !state.deploymentSessionId || !replay.series.action) return;
     pauseDeploymentOfflineReplay();
     try {
       const snapshot = await api(`/api/deploy/orchestrations/${encodeURIComponent(state.deploymentSessionId)}/hardware-replay`, {
@@ -1440,14 +1550,13 @@
 
   function onDeploymentPromptInput() {
     state.deploymentPromptPending = true;
-    const button = $('#applyDeploymentPrompt');
-    if (button) button.disabled = !state.deploymentSessionId || !$('#deploymentTaskPrompt')?.value.trim();
-    if (!state.deploymentSessionId) refreshDeploymentComposition(false).catch(() => {});
+    syncDeploymentButtons(Boolean(state.deploymentSessionId), state.deploymentSnapshot);
   }
 
   function setDeploymentResult(payload, hint = '', error = false) {
-    const output = $('#deploymentResult');
-    if (output) output.textContent = typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2);
+    const alert = $('#deploymentError');
+    alert.classList.toggle('hidden', !error);
+    alert.textContent = error ? [hint, payload?.error || payload?.lastError].filter(Boolean).join(' · ') : '';
     const hintElement = $('#deploymentResultHint');
     if (hintElement) {
       hintElement.textContent = hint || (error ? t('deployFailed') : t('deployReady'));
@@ -1458,7 +1567,7 @@
   function setDeploymentState(value) {
     const element = $('#deploymentState');
     if (!element) return;
-    element.textContent = value || 'disconnected';
+    element.textContent = value === 'disconnected' || !value ? t('deployDisconnected') : value;
     element.className = `deployment-state ${value || 'disconnected'}`;
   }
 
@@ -1483,10 +1592,18 @@
     if ($('#deploymentModelDetail')) $('#deploymentModelDetail').textContent = t('deployModelServiceStopped');
   }
 
+  function selectedModelIsProbe() {
+    const selected = state.deploymentConfigCache.model.get($('#deploymentModelSelect')?.value);
+    return selected?.model?.entrypoint === '__main__:ConnectivityProbe';
+  }
+
   function syncDeploymentButtons(active, snapshot = null) {
     const hasRobotConfig = Boolean($('#deploymentRobotSelect')?.value);
     const hasModelConfig = Boolean($('#deploymentModelSelect')?.value);
-    const configsReady = state.deploymentConfigsReady || Boolean(state.deploymentSessionId);
+    const configsReady = state.deploymentConfigsReady;
+    const probe = selectedModelIsProbe();
+    if (active && hostReport) resetHostCheck();
+    $('#deploymentDoctor').disabled = Boolean(active || !configsReady || hostReport?.pending);
     const selectedModelId = $('#deploymentModelSelect')?.value || null;
     const activeModelId = snapshot?.modelConfigId || null;
     const modelChanged = Boolean(state.deploymentSessionId && selectedModelId
@@ -1498,7 +1615,9 @@
     const changing = ['starting', 'replaying', 'stopping'].includes(snapshot?.state);
     const robotLinked = Boolean(snapshot?.components?.tunnel?.active || snapshot?.components?.ros?.active || snapshot?.components?.client?.active);
     const modelActive = Boolean(snapshot?.components?.model?.active);
-    $('#prepareDeploymentModel').disabled = changing || (modelActive && !modelChanged)
+    const stale = state.pollFailures > 0;
+    $('#prepareDeploymentModel').disabled = stale || changing || (modelActive && !modelChanged)
+      || (probe && (active || hostReport?.pending))
       || !configsReady || !hasRobotConfig || !hasModelConfig;
     if ($('#prepareDeploymentModel')) {
       const modelHealthPassed = latestDeploymentStep(snapshot, 'model_health')?.status === 'passed';
@@ -1509,25 +1628,28 @@
         model: 'deployStartingService',
         model_health: 'deployWaitingModelHealth',
       }[snapshot?.currentStep] || null);
-      $('#prepareDeploymentModel').textContent = t(modelChanged ? 'deploySwitchModel' : (progressKey || 'deployStartModel'));
+      $('#prepareDeploymentModel').textContent = probe
+        ? t('deployProbe')
+        : t(modelChanged ? 'deploySwitchModel' : (progressKey || 'deployStartModel'));
     }
-    $('#checkDeploymentRobot').disabled = !configsReady || !hasRobotConfig || changing || robotLinked
+    $('#checkDeploymentRobot').disabled = stale || !configsReady || !hasRobotConfig || changing || robotLinked
       || Boolean(state.deploymentSessionId && snapshot?.state !== 'model_ready');
     $('#disconnectDeploymentRobot').disabled = changing || !robotLinked;
     $('#closeDeploymentModel').disabled = changing || !modelActive;
     $('#stopDeployment').disabled = !active;
     $('#stopDeployment').hidden = !active;
-    $('#startLiveDeployment').disabled = (!modelReady && !paused) || changing;
-    $('#startLiveDeployment').textContent = t(paused ? 'deployArmLive' : 'deployStartDryRun');
+    $('#startLiveDeployment').disabled = probe || stale || (!modelReady && !paused) || changing || state.startingLive;
+    $('#startLiveDeployment').classList.toggle('live-action', Boolean(paused));
+    $('#startLiveDeployment').textContent = t(paused ? 'deployLiveLabel' : 'deployStartDryRun');
     $('#stopLiveDeployment').disabled = !active || !running;
-    $('#deploymentRobotSelect').disabled = active || !configsReady || !hasRobotConfig;
+    $('#deploymentRobotSelect').disabled = active || !state.deploymentOptionsReady || !hasRobotConfig;
     const canChooseModel = !active || ['model_ready', 'robot_ready', 'stopped', 'fault'].includes(snapshot?.state);
-    $('#deploymentModelSelect').disabled = changing || !canChooseModel || !configsReady || !hasModelConfig;
+    $('#deploymentModelSelect').disabled = stale || changing || !canChooseModel || !state.deploymentOptionsReady || !hasModelConfig;
     $('#deploymentTaskPrompt').disabled = changing;
-    $('#applyDeploymentPrompt').disabled = !active || changing || !$('#deploymentTaskPrompt')?.value.trim();
+    $('#applyDeploymentPrompt').disabled = stale || !active || changing || !$('#deploymentTaskPrompt')?.value.trim();
     const scheduler = deploymentSchedulerForm();
     const schedulerContextReady = !state.deploymentSessionId || (active && modelActive);
-    $('#applyDeploymentScheduler').disabled = changing || state.deploymentSchedulerApplying
+    $('#applyDeploymentScheduler').disabled = stale || changing || state.deploymentSchedulerApplying
       || !schedulerContextReady || !state.deploymentSchedulerDirty || Boolean(scheduler.error);
     $('#applyDeploymentScheduler').textContent = t(state.deploymentSchedulerApplying ? 'deployApplying' : 'deployApply');
     syncDeploymentOfflineControls();
@@ -1535,40 +1657,86 @@
     syncDeploymentHardwareReplayControls();
   }
 
-  async function validateDeploymentRecipe() {
-    try {
-      const robot = deploymentConfig('robot');
-      const model = deploymentConfig('model');
-      await Promise.all([robot, model].map((config) => api('/api/deploy/configs/validate', {
-        method: 'POST', body: JSON.stringify({ config })
-      })));
-      const recipe = await composeDeploymentRecipe();
-      const result = await api('/api/deploy/recipes/validate', {
-        method: 'POST', body: JSON.stringify({ recipe })
-      });
-      setDeploymentResult(result, t('deployValid'));
-      renderDeploymentHosts(result.recipe);
-    } catch (error) {
-      setDeploymentResult({ error: error.message }, t('deployFailed'), true);
-    }
+  const hostCheckLabels = {
+    'probe.result': 'deployProbeResult',
+    'recipe.schema': 'deployDoctorRecipe',
+    'host.robot.connectivity': 'deployDoctorRobot',
+    'host.model.connectivity': 'deployDoctorModel',
+    'host.robot.systemd': 'deployDoctorRobotSystemd',
+    'host.model.systemd': 'deployDoctorModelSystemd',
+    'host.model.ssh': 'deployDoctorModelSsh',
+    'tunnel.workbench': 'deployDoctorWorkbench',
+    'tunnel.reachability': 'deployDoctorRoute',
+    'model.environment': 'deployDoctorEnvironment',
+  };
+  const hostCheck = latestRequest();
+  let hostReport = null;
+
+  function resetHostCheck() {
+    hostCheck.cancel();
+    hostReport = null;
+    renderHostCheck();
   }
 
-  async function doctorDeployment() {
-    setBusy(true, t('deployDoctorRunning'), t('deployDoctorWait'));
+  function renderHostCheck() {
+    const result = $('#deploymentDoctorResult');
+    const hint = $('#deploymentDoctorHint');
+    hint.dataset.i18n = hostReport?.pending ? 'deployDoctorWait' : 'deployDoctorHint';
+    hint.textContent = t(hint.dataset.i18n);
+    $('#deploymentDoctor').disabled = Boolean(hostReport?.pending || state.deploymentSessionId || !state.deploymentConfigsReady);
+    result.hidden = !hostReport?.checks;
+    if (result.hidden) return;
+    const { ok, checks } = hostReport;
+    const warning = checks.some(check => check.status === 'warning');
+    const summary = result.querySelector('summary');
+    summary.dataset.status = !ok ? 'fail' : warning ? 'warning' : 'pass';
+    summary.textContent = hostReport.probe
+      ? t(ok ? 'deployProbePassed' : 'deployProbeFailed')
+      : t(!ok ? 'deployDoctorFailed' : warning ? 'deployDoctorWarning' : 'deployDoctorPassed');
+    const priority = { fail: 0, warning: 1, pass: 2 };
+    const ordered = [...checks].sort((a, b) => priority[a.status] - priority[b.status]);
+    result.querySelector('ul').replaceChildren(...ordered.map(check => {
+      const row = document.createElement('li');
+      row.dataset.status = check.status;
+      const label = hostCheckLabels[check.code];
+      const message = label ? t(label, check.details) : check.message;
+      const mark = { pass: '✓', warning: '!', fail: '✗' }[check.status];
+      row.textContent = [mark, message, check.details?.error].filter(Boolean).join(' ');
+      return row;
+    }));
+  }
+
+  async function checkDeploymentHosts({ probe = false } = {}) {
+    if (hostReport?.pending || !state.deploymentConfigsReady || state.deploymentSessionId) return;
+    const request = hostCheck.start();
+    hostReport = { pending: true };
+    syncDeploymentButtons(false);
+    renderHostCheck();
+    if (probe) setBusy(true, t('deployProbe'), t('deployProbeHint'));
     try {
-      const recipe = await composeDeploymentRecipe();
-      const result = await api('/api/deploy/doctor', {
-        method: 'POST', body: JSON.stringify({ recipe })
+      const recipe = JSON.parse($('#deploymentRecipe').value);
+      const report = await api(probe ? '/api/deploy/probe' : '/api/deploy/doctor', {
+        method: 'POST', signal: request.signal, body: JSON.stringify({ recipe }),
       });
-      setDeploymentResult(result, result.ok ? t('deployDoctorPassed') : t('deployDoctorFailed'), !result.ok);
+      if (!request.current()) return;
+      hostReport = probe
+        ? { ok: true, checks: [{ status: 'pass', code: 'probe.result', details: report }] }
+        : report;
     } catch (error) {
-      setDeploymentResult({ error: error.message }, t('deployFailed'), true);
+      if (!request.current()) return;
+      hostReport = { ok: false, checks: [{ status: 'fail', message: error.message }] };
     } finally {
-      setBusy(false);
+      if (probe) setBusy(false);
+      syncDeploymentButtons(Boolean(state.deploymentSessionId), state.deploymentSnapshot);
     }
+    if (!hostReport?.checks) return;
+    hostReport.probe = probe;
+    $('#deploymentDoctorResult').open = probe || hostReport.checks.some(check => check.status !== 'pass');
+    renderHostCheck();
   }
 
   async function checkDeploymentRobotConnection({ silent = false } = {}) {
+    if (state.pollFailures || !state.deploymentConfigsReady) return false;
     const button = $('#checkDeploymentRobot');
     if (button) button.disabled = true;
     setDeploymentComponentStatus('#deploymentRobotStatus', 'pending', t('deployConnecting'));
@@ -1590,7 +1758,6 @@
           if (error.status !== 404) throw error;
           stopDeploymentPolling();
           state.deploymentSessionId = null;
-          state.deploymentRuntimeKind = null;
           state.deploymentSnapshot = null;
           state.deploymentRobotConnected = false;
           result = await createConnection();
@@ -1599,7 +1766,6 @@
         result = await createConnection();
       }
       state.deploymentSessionId = result.orchestrationId;
-      state.deploymentRuntimeKind = 'recipe';
       state.deploymentRobotConnected = Boolean(result.components?.client?.active);
       renderDeploymentSnapshot(result);
       startDeploymentPolling();
@@ -1625,7 +1791,6 @@
         if (recovered) {
           console.warn('Recovered robot connection after a lost connect response', error);
           state.deploymentSessionId = recovered.orchestrationId;
-          state.deploymentRuntimeKind = 'recipe';
           state.deploymentRobotConnected = true;
           renderDeploymentSnapshot(recovered);
           startDeploymentPolling();
@@ -1645,6 +1810,8 @@
   }
 
   async function prepareDeploymentModel() {
+    if (state.pollFailures || !state.deploymentConfigsReady) return;
+    if (selectedModelIsProbe()) return checkDeploymentHosts({ probe: true });
     setBusy(true, t('deployPreparingModel'), t('deployPreparingModelHint'));
     try {
       const createPreparation = async () => api('/api/deploy/orchestrations/prepare-model', {
@@ -1678,7 +1845,6 @@
           if (error.status !== 404) throw error;
           stopDeploymentPolling();
           state.deploymentSessionId = null;
-          state.deploymentRuntimeKind = null;
           state.deploymentSnapshot = null;
           state.deploymentRobotConnected = false;
           snapshot = await createPreparation();
@@ -1687,13 +1853,11 @@
         snapshot = await createPreparation();
       }
       state.deploymentSessionId = snapshot.orchestrationId;
-      state.deploymentRuntimeKind = 'recipe';
       renderDeploymentSnapshot(snapshot);
       setDeploymentResult(snapshot, t('deployCheckingRobotStartingModel'));
       startDeploymentPolling();
     } catch (error) {
       if (!state.deploymentSessionId) {
-        state.deploymentRuntimeKind = null;
         state.deploymentSnapshot = null;
       }
       syncDeploymentButtons(Boolean(state.deploymentSessionId), state.deploymentSnapshot);
@@ -1742,30 +1906,37 @@
     }
   }
 
-  function startDeploymentPolling() {
+  function startDeploymentPolling(immediate = false) {
     stopDeploymentPolling();
     const sessionId = state.deploymentSessionId;
-    if (!sessionId) return;
+    if (!sessionId || state.primaryLayer !== 'deploy') return;
     const generation = state.deploymentPollGeneration;
     const poll = async () => {
       if (generation !== state.deploymentPollGeneration || state.deploymentSessionId !== sessionId) return;
       state.deploymentTimer = null;
       await refreshDeploymentSession(sessionId, generation);
       if (generation === state.deploymentPollGeneration && state.deploymentSessionId === sessionId) {
-        state.deploymentTimer = window.setTimeout(poll, 500);
+        const delay = Math.min(8000, 500 * 2 ** state.pollFailures);
+        state.deploymentTimer = window.setTimeout(poll, delay);
       }
     };
     let nextPreviewAt = performance.now();
     const previewPoll = async () => {
       if (generation !== state.deploymentPollGeneration || state.deploymentSessionId !== sessionId) return;
       state.deploymentPreviewTimer = null;
+      if (document.hidden || state.deploymentOfflineReplay || state.deploymentOfflineResult || state.pollFailures) {
+        nextPreviewAt = performance.now() + 500;
+        state.deploymentPreviewTimer = window.setTimeout(previewPoll, 500);
+        return;
+      }
       try {
         const response = await fetch(`/api/deploy/orchestrations/${encodeURIComponent(sessionId)}/live-preview`, {
           headers: { 'X-LeRobot-Token': token },
         });
         if (response.ok) {
           const payload = await response.json();
-          if (generation === state.deploymentPollGeneration && state.deploymentSessionId === sessionId) {
+          if (generation === state.deploymentPollGeneration && state.deploymentSessionId === sessionId
+              && !document.hidden && !state.deploymentOfflineReplay && !state.deploymentOfflineResult) {
             renderDeploymentLivePreview(payload.livePreview, state.deploymentSnapshot?.modelIo?.input);
           }
         }
@@ -1776,7 +1947,8 @@
         state.deploymentPreviewTimer = window.setTimeout(previewPoll, Math.max(0, nextPreviewAt - performance.now()));
       }
     };
-    state.deploymentTimer = window.setTimeout(poll, 500);
+    if (immediate) poll();
+    else state.deploymentTimer = window.setTimeout(poll, 500);
     state.deploymentPreviewTimer = window.setTimeout(previewPoll, 0);
   }
 
@@ -1797,8 +1969,12 @@
       const wasClosingModel = state.deploymentSnapshot?.currentStep === 'model_close';
       const wasPausingEvaluation = state.deploymentSnapshot?.state === 'stopping'
         && state.deploymentSnapshot?.currentStep?.startsWith('evaluation_');
-      const snapshot = await api(`/api/deploy/orchestrations/${encodeURIComponent(sessionId)}?includePreview=false&includeModelImages=false&trajectoryPoints=360`);
+      const snapshot = await api(`/api/deploy/orchestrations/${encodeURIComponent(sessionId)}?includePreview=false&includeModelImages=false&trajectoryPoints=360`, { signal: AbortSignal.timeout?.(8000) });
       if (!requestIsCurrent()) return;
+      if (state.pollFailures) {
+        state.pollFailures = 0;
+        $('#deploymentError').classList.add('hidden');
+      }
       renderDeploymentSnapshot(snapshot);
       if (wasDisconnecting && snapshot.state === 'model_ready') {
         state.deploymentRobotConnected = false;
@@ -1810,9 +1986,7 @@
       if (wasPausingEvaluation && snapshot.state === 'dry_run') {
         setDeploymentResult(snapshot, t('deployEvaluationPaused'));
       }
-      const anyManagedActive = Object.values(snapshot.components || {}).some((component) => component?.active);
-      if (['stopped', 'disconnected'].includes(snapshot.state) || (snapshot.state === 'fault' && !anyManagedActive)) {
-        stopDeploymentPolling();
+      if (!sessionActive(snapshot)) {
         const faulted = snapshot.state === 'fault';
         setDeploymentResult(
           snapshot,
@@ -1821,65 +1995,59 @@
             : (faulted ? t('deployFaultHint') : t('deployStateMessage', { state: snapshot.state })),
           faulted,
         );
-        state.deploymentSessionId = null;
-        state.deploymentRuntimeKind = null;
-        state.deploymentSnapshot = null;
-        state.deploymentRobotConnected = false;
-        resetDeploymentRuntimeViews();
-        syncDeploymentButtons(false);
+        releaseSession();
       } else if (snapshot.state === 'fault') {
-        stopDeploymentPolling();
         setDeploymentResult(snapshot, t('deployFaultHint'), true);
       }
     } catch (error) {
       if (!requestIsCurrent()) return;
-      stopDeploymentPolling();
       if (error.status === 404) {
-        state.deploymentSessionId = null;
-        state.deploymentRuntimeKind = null;
-        state.deploymentSnapshot = null;
-        state.deploymentRobotConnected = false;
-        resetDeploymentRuntimeViews();
-        syncDeploymentButtons(false);
+        releaseSession();
+        setDeploymentState('disconnected');
         return;
       }
-      setDeploymentResult({ error: error.message }, t('deployFailed'), true);
+      // Retry reads only. A transport failure never proves the robot stopped.
+      state.pollFailures = Math.min(state.pollFailures + 1, 4);
+      syncDeploymentButtons(true, state.deploymentSnapshot);
+      setDeploymentResult({ error: error.message }, t('deployRetrying'), true);
     }
   }
 
   async function stopDeploymentSession() {
-    stopDeploymentPolling();
     if (!state.deploymentSessionId) return;
+    stopDeploymentPolling();
+    $('#stopDeployment').disabled = true;
     if (state.deploymentOfflineReplay) closeDeploymentOfflineReplay();
     if (state.deploymentOfflineResult) closeDeploymentOfflineResult();
     try {
       const result = await api(`/api/deploy/orchestrations/${encodeURIComponent(state.deploymentSessionId)}/stop`, { method: 'POST' });
-      setDeploymentState(result.state);
+      renderDeploymentSnapshot(result);
+      if (sessionActive(result)) {
+        startDeploymentPolling();
+        return;
+      }
       setDeploymentResult(result, t('deployStopped'));
+      releaseSession();
     } catch (error) {
       setDeploymentResult({ error: error.message }, t('deployFailed'), true);
-    } finally {
-      state.deploymentSessionId = null;
-      state.deploymentRuntimeKind = null;
-      state.deploymentSnapshot = null;
-      state.deploymentRobotConnected = false;
-      resetDeploymentRuntimeViews();
-      syncDeploymentButtons(false);
-      setDeploymentComponentStatus('#deploymentRobotStatus', 'idle', t('deployConnectionUnchecked'));
-      setDeploymentComponentStatus('#deploymentModelStatus', 'idle', t('deployNotStarted'));
+      $('#stopDeployment').disabled = false;
+      startDeploymentPolling();
     }
   }
 
   async function startLiveDeployment() {
-    if (!state.deploymentSessionId) return;
+    if (!state.deploymentSessionId || state.startingLive || state.pollFailures > 0) return;
     if (state.deploymentOfflineReplay) closeDeploymentOfflineReplay();
     if (state.deploymentOfflineResult) closeDeploymentOfflineResult();
     const taskPrompt = $('#deploymentTaskPrompt')?.value.trim() || '';
     if (!taskPrompt) {
       setDeploymentResult({ error: t('deployPromptChoose') }, t('deployPromptMissing'), true);
+      showDeploymentPanel('connect');
       $('#deploymentTaskPrompt')?.focus();
       return;
     }
+    const generation = state.deploymentPollGeneration;
+    state.startingLive = true;
     const button = $('#startLiveDeployment');
     if (button) button.disabled = true;
     try {
@@ -1906,9 +2074,15 @@
         prepared = await api(`${base}/prompt`, {
           method: 'POST', body: JSON.stringify({ taskPrompt })
         });
+        if (generation !== state.deploymentPollGeneration) return;
         renderDeploymentSnapshot(prepared);
       }
+      const ready = () => generation === state.deploymentPollGeneration && !state.pollFailures
+        && state.deploymentSessionId === prepared.orchestrationId
+        && state.deploymentSnapshot?.state === 'dry_run' && $('#deploymentTaskPrompt').value.trim() === taskPrompt;
+      if (!ready()) return;
       const challenge = await api(`${base}/arm-challenge`, { method: 'POST' });
+      if (!ready()) return;
       const snapshot = await api(`${base}/start-live`, {
         method: 'POST',
         body: JSON.stringify({
@@ -1922,6 +2096,7 @@
     } catch (error) {
       setDeploymentResult({ error: error.message }, t('deployFailed'), true);
     } finally {
+      state.startingLive = false;
       syncDeploymentButtons(Boolean(state.deploymentSessionId), state.deploymentSnapshot);
     }
   }
@@ -1941,7 +2116,7 @@
   }
 
   async function applyDeploymentPrompt() {
-    if (!state.deploymentSessionId) return;
+    if (state.pollFailures || !state.deploymentSessionId) return;
     const taskPrompt = $('#deploymentTaskPrompt')?.value.trim() || '';
     if (!taskPrompt) return;
     const button = $('#applyDeploymentPrompt');
@@ -1960,6 +2135,7 @@
   }
 
   async function applyDeploymentScheduler() {
+    if (state.pollFailures) return;
     const form = deploymentSchedulerForm();
     if (form.error) {
       setDeploymentResult({ error: form.error }, t('deploySchedulerInvalid'), true);
@@ -1996,7 +2172,7 @@
   }
 
   async function recordDeploymentPose() {
-    if (!state.deploymentSessionId) return;
+    if (state.pollFailures || !state.deploymentSessionId) return;
     const suggested = `${t('deployPose')} ${new Date().toLocaleTimeString(window.EmbodyI18n?.getLang?.() === 'en' ? 'en-US' : 'zh-CN', { hour12: false })}`;
     const name = $('#deploymentPoseName')?.value.trim() || suggested;
     try {
@@ -2014,7 +2190,7 @@
 
   async function moveDeploymentPose() {
     const poseId = $('#deploymentPoseSelect')?.value;
-    if (!state.deploymentSessionId || !poseId) return;
+    if (state.pollFailures || !state.deploymentSessionId || !poseId) return;
     setBusy(true, t('deployMovingPose'), t('deployMovingPoseHint'));
     try {
       const snapshot = await api(`/api/deploy/orchestrations/${encodeURIComponent(state.deploymentSessionId)}/poses/${encodeURIComponent(poseId)}/move`, {
@@ -2028,7 +2204,9 @@
 
   async function deleteDeploymentPose() {
     const poseId = $('#deploymentPoseSelect')?.value;
-    if (!state.deploymentSessionId || !poseId) return;
+    if (state.pollFailures || !state.deploymentSessionId || !poseId) return;
+    const name = $('#deploymentPoseSelect').selectedOptions[0]?.textContent || poseId;
+    if (!confirm(t('deployPoseRemoveConfirm', { name }))) return;
     try {
       const snapshot = await api(`/api/deploy/orchestrations/${encodeURIComponent(state.deploymentSessionId)}/poses/${encodeURIComponent(poseId)}`, {
         method: 'DELETE'
@@ -2036,12 +2214,6 @@
       renderDeploymentSnapshot(snapshot);
       setDeploymentResult(snapshot, t('deployPoseDeleted'));
     } catch (error) { setDeploymentResult({ error: error.message }, t('deployPoseDeleteFailed'), true); }
-  }
-
-  function downloadDeploymentRecord() {
-    if (!state.deploymentSessionId) return;
-    const path = `/api/deploy/orchestrations/${encodeURIComponent(state.deploymentSessionId)}/manifest`;
-    window.open(path, '_blank', 'noopener');
   }
 
   function latestDeploymentStep(snapshot, name) {
@@ -2092,7 +2264,6 @@
     if (!snapshot) return;
     state.deploymentSnapshot = snapshot;
     setDeploymentState(snapshot.state);
-    state.deploymentRuntimeKind = 'recipe';
     const observedPrompt = snapshot.modelIo?.input?.prompt;
     const promptInput = $('#deploymentTaskPrompt');
     const selectedModelId = $('#deploymentModelSelect')?.value;
@@ -2102,7 +2273,7 @@
       promptInput.value = observedPrompt;
       state.deploymentPromptPending = false;
     }
-    syncDeploymentButtons(!['disconnected', 'stopped', 'fault'].includes(snapshot.state), snapshot);
+    syncDeploymentButtons(sessionActive(snapshot), snapshot);
     const robotPrecheck = latestDeploymentStep(snapshot, 'robot_precheck');
     const robotLinked = Boolean(snapshot.components?.tunnel?.active || snapshot.components?.ros?.active || snapshot.components?.client?.active);
     const progress = deploymentStepProgress(snapshot);
@@ -2173,7 +2344,7 @@
           : '';
         $('#deploymentSchedulerHint').textContent = t('deploySchedulerEffective', { output: scheduler.outputSteps, used: scheduler.actionSteps, prefetch });
       }
-      syncDeploymentButtons(!['disconnected', 'stopped', 'fault'].includes(snapshot.state), snapshot);
+      syncDeploymentButtons(sessionActive(snapshot), snapshot);
     }
     renderDeploymentPoses(snapshot.recordedPoses || []);
     renderDeploymentRecording(snapshot.recording, snapshot.state);
@@ -2182,20 +2353,9 @@
     }
     renderDeploymentModelIo(snapshot.modelIo, snapshot.dryRunSafety, snapshot.trajectoryHistory, snapshot.runtimeTiming, snapshot.clientRuntime);
     refreshDeploymentExecutionLog(false);
-    const output = $('#deploymentResult');
-    if (output) output.textContent = JSON.stringify({
-      state: snapshot.state,
-      mode: snapshot.mode,
-      currentStep: snapshot.currentStep,
-      components: snapshot.components,
-      steps: snapshot.steps,
-      dryRunSafety: snapshot.dryRunSafety,
-      lastError: snapshot.lastError,
-      recentEvents: (snapshot.events || []).slice(-30),
-    }, null, 2);
     const hint = $('#deploymentResultHint');
     if (hint) {
-      hint.textContent = `${snapshot.name || snapshot.deploymentId} · ${snapshot.state}`;
+      hint.textContent = [snapshot.name || snapshot.deploymentId, snapshot.state].filter(Boolean).join(' · ');
       hint.classList.toggle('error', snapshot.state === 'fault');
     }
   }
@@ -2203,6 +2363,9 @@
   function renderDeploymentPoses(poses) {
     const select = $('#deploymentPoseSelect');
     if (!select) return;
+    const key = JSON.stringify([t('deployNoRecordedPose'), poses.map(pose => [pose.poseId, pose.name])]);
+    if (key === state.poseRenderKey) return;
+    state.poseRenderKey = key;
     const previous = select.value;
     select.innerHTML = poses.length
       ? poses.map((pose) => `<option value="${escapeAttr(pose.poseId)}">${escapeHtml(pose.name)}</option>`).join('')
@@ -2215,13 +2378,13 @@
     const hasPose = Boolean($('#deploymentPoseSelect')?.value);
     const snapshot = state.deploymentSnapshot;
     const stateName = snapshot?.state;
-    const clientActive = Boolean(state.deploymentSessionId && snapshot?.components?.client?.active);
+    const clientActive = Boolean(!state.pollFailures && state.deploymentSessionId && snapshot?.components?.client?.active);
     const robotState = snapshot?.robotState;
     const hasState = clientActive && Array.isArray(robotState?.values);
     const canMove = hasPose && clientActive && ['robot_ready', 'dry_run', 'running'].includes(stateName);
     if ($('#recordDeploymentPose')) $('#recordDeploymentPose').disabled = !hasState;
     if ($('#moveDeploymentPose')) $('#moveDeploymentPose').disabled = !canMove;
-    if ($('#deleteDeploymentPose')) $('#deleteDeploymentPose').disabled = !hasPose;
+    if ($('#deleteDeploymentPose')) $('#deleteDeploymentPose').disabled = state.pollFailures > 0 || !hasPose;
     const hint = $('#deploymentPoseHint');
     if (hint) hint.textContent = hasState
       ? t('deployPoseReady', { n: robotState.values.length })
@@ -2330,10 +2493,13 @@
   function renderDeploymentLogRows(rows) {
     const output = $('#deploymentExecutionLog');
     if (!output) return;
+    const filter = ($('#deploymentLogFilter')?.value || '').trim().toLowerCase();
+    const key = JSON.stringify([filter, t('deployNoMatchingLogs'), rows]);
+    if (key === state.logRenderKey) return;
+    state.logRenderKey = key;
     const wasEmpty = state.deploymentLogRows.length === 0;
     const nearBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 28;
     state.deploymentLogRows = rows;
-    const filter = ($('#deploymentLogFilter')?.value || '').trim().toLowerCase();
     const visible = filter ? rows.filter((row) => `${row.tag} ${row.message}`.toLowerCase().includes(filter)) : rows;
     output.innerHTML = visible.length ? visible.map((row) => `
       <div class="deployment-log-row ${escapeAttr(row.level)}">
@@ -2356,13 +2522,15 @@
     if (!force && state.deploymentLogRefreshTick % 4 !== 0) return;
     if (!state.deploymentSessionId || state.deploymentLogLoading) return;
     state.deploymentLogLoading = true;
+    const sessionId = state.deploymentSessionId;
+    const current = () => state.deploymentSessionId === sessionId && $('#deploymentLogSource').value === source;
     try {
       const result = await api(`/api/deploy/orchestrations/${encodeURIComponent(state.deploymentSessionId)}/logs`, {
         method: 'POST', body: JSON.stringify({ component: source, lines: 160 })
       });
-      renderDeploymentLogRows(componentLogRows(result.lines, source));
+      if (current()) renderDeploymentLogRows(componentLogRows(result.lines, source));
     } catch (error) {
-      renderDeploymentLogRows([{ time: '--:--:--', level: 'error', tag: source, message: t('deployLogReadFailed', { msg: error.message }) }]);
+      if (current()) renderDeploymentLogRows([{ time: '--:--:--', level: 'error', tag: source, message: t('deployLogReadFailed', { msg: error.message }) }]);
     } finally {
       state.deploymentLogLoading = false;
     }
@@ -2502,19 +2670,6 @@
     });
   }
 
-  function renderDeploymentStateVector(inputState) {
-    if (!$('#deploymentStateGrid') || !$('#deploymentStateLabel') || !$('#deploymentStateKey')) return;
-    $('#deploymentStateLabel').textContent = inputState?.label || t('deployStateInput');
-    $('#deploymentStateKey').textContent = inputState?.key || '—';
-    const stateValues = Array.isArray(inputState?.values) ? inputState.values : [];
-    $('#deploymentStateGrid').innerHTML = stateValues.length
-      ? stateValues.map((value, index) => {
-        const name = inputState.names?.[index] || `state_${index + 1}`;
-        return `<div class="deployment-vector-item"><strong title="${escapeAttr(name)}">${escapeHtml(name)}</strong><span>${escapeHtml(formatModelIoValue(value))}</span><small>${escapeHtml(inputState.units?.[index] || '')}</small></div>`;
-      }).join('')
-      : `<div class="deployment-io-empty">${escapeHtml(t('deployNoStateVector'))}</div>`;
-  }
-
   function rememberDeploymentLiveState(inputState, capturedMonotonicNs) {
     const values = Array.isArray(inputState?.values) ? inputState.values.map(Number) : [];
     const captured = Number(capturedMonotonicNs);
@@ -2648,6 +2803,7 @@
     const grid = $('#deploymentCameraGrid');
     const meta = $('#deploymentLivePreviewMeta');
     if (!grid || !meta) return;
+    if (state.deploymentOfflineReplay || state.deploymentOfflineResult) return;
     const liveState = livePreview?.state;
     const liveStateUpdated = rememberDeploymentLiveState(
       liveState,
@@ -2685,7 +2841,7 @@
     }
 
     const signature = cameras.map((camera, index) => String(camera.key || camera.label || index));
-    const cards = Array.from(grid.querySelectorAll('.deployment-camera-card'));
+    let cards = Array.from(grid.querySelectorAll('.deployment-camera-card'));
     const currentSignature = cards.map((card) => card.dataset.cameraKey || '');
     if (JSON.stringify(signature) !== JSON.stringify(currentSignature)) {
       grid.innerHTML = cameras.map((camera, index) => {
@@ -2693,13 +2849,13 @@
         const label = camera.label || camera.key || t('deployImageInput');
         return `<figure class="deployment-camera-card" data-camera-key="${escapeAttr(key)}"><img alt="${escapeAttr(label)}"><figcaption><strong>${escapeHtml(label)}</strong><small></small></figcaption></figure>`;
       }).join('');
+      cards = Array.from(grid.querySelectorAll('.deployment-camera-card'));
     }
 
     cameras.forEach((camera, index) => {
-      const key = String(camera.key || camera.label || index);
       const url = safeModelImageUrl(camera.dataUrl);
       if (!url) return;
-      const card = Array.from(grid.querySelectorAll('.deployment-camera-card')).find((item) => item.dataset.cameraKey === key);
+      const card = cards[index];
       const imageElement = card?.querySelector('img');
       if (imageElement && imageElement.src !== url) imageElement.src = url;
       const size = camera.width && camera.height ? `${camera.width} × ${camera.height}` : 'JPEG';
@@ -2785,163 +2941,6 @@
       { id: 'all', label: t('filterAll'), indexes: Array.from({ length: width }, (_, index) => index) },
     ].filter((group) => group.indexes.length);
     return { names, groups };
-  }
-
-  function legacyDeploymentTrajectoryData(action, chunk, history) {
-    const requested = $('#deploymentTrajectorySource')?.value || state.deploymentTrajectorySource || 'state';
-    const windowSeconds = Number($('#deploymentTrajectoryWindow')?.value) || 20;
-    const historyKey = ['state', 'planned', 'executed'].includes(requested) ? requested : null;
-    let points = historyKey && Array.isArray(history?.[historyKey]) ? history[historyKey] : [];
-    let source = requested;
-    if (source === 'chunk') {
-      return {
-        source: 'chunk',
-        rows: chunk,
-        xValues: chunk.map((_, index) => index + 1),
-        xLabel: t('deployActionStep'),
-        names: action.names || [],
-        units: action.units || [],
-      };
-    }
-    if (!points.length) {
-      return { source, rows: [], xValues: [], xLabel: t('deployRecentSeconds', { n: windowSeconds }), names: history?.names || action.names || [], units: history?.units || action.units || [] };
-    }
-    const latest = Math.max(...points.map((point) => Number(point.tNs)).filter(Number.isFinite));
-    const cutoff = latest - windowSeconds * 1e9;
-    points = points.filter((point) => Number(point.tNs) >= cutoff && Array.isArray(point.values));
-    const stateSource = source === 'state';
-    return {
-      source,
-      rows: points.map((point) => point.values),
-      xValues: points.map((point) => (Number(point.tNs) - latest) / 1e9),
-      xLabel: t('deployRecentSeconds', { n: windowSeconds }),
-      names: stateSource ? (history.stateNames || action.names || []) : (history.names || action.names || []),
-      units: stateSource ? (history.stateUnits || action.units || []) : (history.units || action.units || []),
-    };
-  }
-
-  function renderLegacyCurrentDeploymentTrajectory() {
-    state.deploymentTrajectorySource = $('#deploymentTrajectorySource')?.value || 'executed';
-    const action = state.deploymentSnapshot?.modelIo?.output?.action || {};
-    const chunk = Array.isArray(action.chunk) ? action.chunk.filter(Array.isArray) : [];
-    renderDeploymentActionTrajectory(action, chunk, state.deploymentSnapshot?.trajectoryHistory);
-  }
-
-  function renderLegacyDeploymentActionTrajectory(action, chunk, history = null) {
-    const canvas = $('#deploymentActionTrajectory');
-    const legend = $('#deploymentTrajectoryLegend');
-    const groupContainer = $('#deploymentTrajectoryGroups');
-    if (!canvas || !legend || !groupContainer) return;
-    const data = legacyDeploymentTrajectoryData(action, chunk, history);
-    const rows = data.rows || [];
-    const width = rows[0]?.length || 0;
-    if (!width || !rows.length) {
-      legend.innerHTML = `<span>${escapeHtml(t('deployWaitingActionOutput'))}</span>`;
-      return;
-    }
-    const sourceAction = { names: data.names, units: data.units };
-    const { names, groups } = deploymentTrajectoryGroups(sourceAction, width);
-    if (!groups.some((group) => group.id === state.deploymentTrajectoryGroup)) {
-      state.deploymentTrajectoryGroup = groups[0]?.id || 'all';
-    }
-    groupContainer.innerHTML = groups.map((group) =>
-      `<button type="button" data-trajectory-group="${escapeAttr(group.id)}" class="${group.id === state.deploymentTrajectoryGroup ? 'active' : ''}">${escapeHtml(group.label)}</button>`
-    ).join('');
-    const selected = groups.find((group) => group.id === state.deploymentTrajectoryGroup) || groups[0];
-    const indexes = selected.indexes;
-    legend.innerHTML = indexes.map((index, colorIndex) =>
-      `<span><i style="background:${deploymentTrajectoryColors[colorIndex % deploymentTrajectoryColors.length]}"></i>${escapeHtml(names[index])}</span>`
-    ).join('');
-
-    const rect = canvas.getBoundingClientRect();
-    const cssWidth = Math.max(320, Math.floor(rect.width || 800));
-    const cssHeight = Math.max(180, Math.floor(rect.height || 220));
-    const ratio = Math.min(2, window.devicePixelRatio || 1);
-    if (canvas.width !== Math.floor(cssWidth * ratio) || canvas.height !== Math.floor(cssHeight * ratio)) {
-      canvas.width = Math.floor(cssWidth * ratio);
-      canvas.height = Math.floor(cssHeight * ratio);
-    }
-    const context = canvas.getContext('2d');
-    context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    context.clearRect(0, 0, cssWidth, cssHeight);
-    const margin = { left: 48, right: 18, top: 16, bottom: 30 };
-    const plotWidth = cssWidth - margin.left - margin.right;
-    const plotHeight = cssHeight - margin.top - margin.bottom;
-    const perDimension = ($('#deploymentTrajectoryScale')?.value || 'shared') === 'per';
-    const seriesStats = new Map(indexes.map((index) => {
-      const values = rows.map((row) => Number(row[index])).filter(Number.isFinite);
-      return [index, { minimum: Math.min(...values), maximum: Math.max(...values) }];
-    }));
-    const values = indexes.flatMap((index) => rows.map((row) => Number(row[index])).filter(Number.isFinite));
-    let minimum = perDimension ? 0 : Math.min(...values);
-    let maximum = perDimension ? 1 : Math.max(...values);
-    if (!Number.isFinite(minimum) || !Number.isFinite(maximum)) return;
-    if (minimum === maximum) {
-      const delta = Math.max(0.1, Math.abs(minimum) * 0.1);
-      minimum -= delta;
-      maximum += delta;
-    } else {
-      const padding = (maximum - minimum) * 0.12;
-      minimum -= padding;
-      maximum += padding;
-    }
-    const xValues = data.xValues || rows.map((_, index) => index);
-    const xMinimum = Math.min(...xValues);
-    const xMaximum = Math.max(...xValues);
-    const x = (step) => margin.left + (xMaximum === xMinimum ? 0 : (xValues[step] - xMinimum) / (xMaximum - xMinimum)) * plotWidth;
-    const y = (value) => margin.top + (maximum - value) / (maximum - minimum) * plotHeight;
-    context.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
-    context.lineWidth = 1;
-    for (let tick = 0; tick <= 4; tick += 1) {
-      const yy = margin.top + tick / 4 * plotHeight;
-      const value = maximum - tick / 4 * (maximum - minimum);
-      context.strokeStyle = '#e2e8f0';
-      context.beginPath(); context.moveTo(margin.left, yy); context.lineTo(cssWidth - margin.right, yy); context.stroke();
-      context.fillStyle = '#64748b';
-      context.textAlign = 'right';
-      context.fillText(perDimension ? `${Math.round(value * 100)}%` : formatModelIoValue(value), margin.left - 7, yy + 3);
-    }
-    if (!perDimension && minimum < 0 && maximum > 0) {
-      context.strokeStyle = '#94a3b8';
-      context.setLineDash([4, 4]);
-      context.beginPath(); context.moveTo(margin.left, y(0)); context.lineTo(cssWidth - margin.right, y(0)); context.stroke();
-      context.setLineDash([]);
-    }
-    for (let tick = 0; tick <= 4; tick += 1) {
-      const step = Math.round(tick / 4 * Math.max(0, rows.length - 1));
-      const xx = x(step);
-      context.fillStyle = '#94a3b8';
-      context.textAlign = 'center';
-      const label = data.source === 'chunk' ? String(step + 1) : `${xValues[step].toFixed(1)}s`;
-      context.fillText(label, xx, cssHeight - 10);
-    }
-    indexes.forEach((index, colorIndex) => {
-      const series = rows.map((row) => Number(row[index]));
-      const stats = seriesStats.get(index);
-      const plotValue = (value) => {
-        if (!perDimension || !stats || stats.minimum === stats.maximum) return perDimension ? 0.5 : value;
-        return (value - stats.minimum) / (stats.maximum - stats.minimum);
-      };
-      context.strokeStyle = deploymentTrajectoryColors[colorIndex % deploymentTrajectoryColors.length];
-      context.lineWidth = 2;
-      context.lineJoin = 'round';
-      context.lineCap = 'round';
-      context.beginPath();
-      series.forEach((value, step) => {
-        if (!Number.isFinite(value)) return;
-        if (step === 0) context.moveTo(x(step), y(plotValue(value)));
-        else context.lineTo(x(step), y(plotValue(value)));
-      });
-      context.stroke();
-      if (series.length <= 60) series.forEach((value, step) => {
-          if (!Number.isFinite(value)) return;
-          context.fillStyle = deploymentTrajectoryColors[colorIndex % deploymentTrajectoryColors.length];
-          context.beginPath(); context.arc(x(step), y(plotValue(value)), 1.8, 0, Math.PI * 2); context.fill();
-        });
-    });
-    context.fillStyle = '#64748b';
-    context.textAlign = 'center';
-    context.fillText(`${data.xLabel}${perDimension ? ` · ${t('deployPerDimensionScale')}` : ''}`, margin.left + plotWidth / 2, cssHeight - 2);
   }
 
   function deploymentTrajectoryRate(history, runtimeTiming) {
@@ -3295,57 +3294,6 @@
     );
   }
 
-  function renderDeploymentComponents(components) {
-    const container = $('#deploymentComponents');
-    if (!container) return;
-    container.classList.remove('hidden');
-    container.innerHTML = Object.entries(components)
-      .filter(([name]) => ['model', 'tunnel', 'ros', 'client'].includes(name))
-      .map(([name, value]) => `<div class="deployment-component ${value.active ? 'active' : ''}">
-        <span><i></i><strong>${escapeHtml(name)}</strong><small>${escapeHtml(value.active ? 'active' : 'inactive')}</small></span>
-      </div>`).join('');
-  }
-
-  async function onDeploymentComponentAction(event) {
-    const button = event.target.closest('[data-component-action]');
-    if (!button || !state.deploymentSessionId || state.deploymentRuntimeKind !== 'recipe') return;
-    const component = button.dataset.component;
-    const action = button.dataset.componentAction;
-    try {
-      let result;
-      if (action === 'logs') {
-        result = await api(`/api/deploy/orchestrations/${encodeURIComponent(state.deploymentSessionId)}/logs`, {
-          method: 'POST', body: JSON.stringify({ component, lines: 200 })
-        });
-        setDeploymentResult(result, t('deployRecentComponentLogs', { component }));
-      } else {
-        if (!window.confirm(t('deployRestartConfirm', { component }))) return;
-        setBusy(true, t('deployRestarting', { component }), t('deployRestartingHint'));
-        result = await api(`/api/deploy/orchestrations/${encodeURIComponent(state.deploymentSessionId)}/components/${encodeURIComponent(component)}/restart`, { method: 'POST' });
-        renderDeploymentSnapshot(result);
-        setDeploymentResult(result, t('deployRestarted', { component }));
-      }
-    } catch (error) {
-      setDeploymentResult({ component, error: error.message }, t('deployFailed'), true);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function renderDeploymentHosts(recipe) {
-    const container = $('#deploymentHosts');
-    if (!container) return;
-    const hosts = recipe?.hosts && typeof recipe.hosts === 'object' ? Object.entries(recipe.hosts) : [];
-    if (!hosts.length) {
-      container.innerHTML = `<div class="muted">${escapeHtml(t('deployNoHosts'))}</div>`;
-      return;
-    }
-    container.innerHTML = hosts.map(([name, host]) => `<article class="deployment-host-card">
-      <div class="deployment-host-head"><strong>${escapeHtml(name)}</strong><code>${escapeHtml(`${host.user}@${host.address}:${host.port || 22}`)}</code></div>
-      <div class="muted">${escapeHtml(t('deployConnectionLabel'))}：${escapeHtml(host.connection === 'local' ? t('deployLocalHost') : 'SSH')} · ${escapeHtml(t('deployAuthLabel'))}：${escapeHtml(host.connection === 'local' ? t('deployNoManagedAuth') : (host.auth?.type || t('deployNotConfigured')))} · systemd：${escapeHtml(host.service_manager || 'system')} · ${escapeHtml(host.connection === 'local' ? t('deployLocalExecutionHint') : t('deploySshExecutionHint'))}</div>
-    </article>`).join('');
-  }
-
   function bindLanguage() {
     const select = $('#langSelect');
     if (!select || select.dataset.bound === '1') return;
@@ -3360,13 +3308,13 @@
         return;
       }
       window.EmbodyI18n.setLang(select.value);
-      refreshLocalizedUi();
     });
     window.addEventListener('embody:langchange', () => refreshLocalizedUi());
   }
 
   function refreshLocalizedUi() {
-    window.EmbodyI18n?.applyStaticI18n();
+    browser.localize();
+    serverStatus($('#serverStatus span').dataset.i18n);
     renderQuarantineReasonOptions();
     if (state.dataset) {
       renderSummary();
@@ -3376,9 +3324,6 @@
         renderLabelPanel();
         renderQcInlineEvidence();
         drawTrajectory(state.trajectory, Number($('#timeline').value) || 0);
-        const prompt = episodePrompt(currentEpisode()) || '—';
-        const promptEl = $('#episodePrompt');
-        if (promptEl) promptEl.textContent = prompt;
       }
       const toggle = $('#headerToggle');
       if (toggle) {
@@ -3386,31 +3331,17 @@
         toggle.title = collapsed ? t('expandHeader') : t('collapseHeader');
         toggle.setAttribute('aria-label', toggle.title);
       }
-    } else if (state.currentFolder) {
-      browse(state.currentFolder);
     }
-    try { renderConvertJobDock(); } catch {}
-    try { renderConvertFidelity(); } catch {}
-    try { if (!$('#exportDialog')?.classList.contains('hidden')) renderExportDialog(); } catch {}
-    try { if (!$('#mergeDialog')?.classList.contains('hidden')) renderMergeDialog(); } catch {}
-    try {
-      if (state.qcSummary) {
-        renderQcSummary();
-        renderQcEpisodeTable();
-        renderQcPagination();
-      }
-    } catch {}
-    try {
-      if ($('#deploymentRobotConfig')?.value.trim() && $('#deploymentModelConfig')?.value.trim()) {
-        refreshDeploymentComposition(false).catch(() => {});
-      }
-    } catch {}
+    operations.localize();
+    qcWorkspace.localize();
+    renderHostCheck();
     try {
       if (state.deploymentSnapshot) {
         state.deploymentModelIoRenderKey = null;
         renderDeploymentSnapshot(state.deploymentSnapshot);
       }
       else {
+        showDeploymentTargets();
         setDeploymentComponentStatus('#deploymentRobotStatus', 'idle', t('deployConnectionUnchecked'));
         setDeploymentComponentStatus('#deploymentModelStatus', 'idle', t('deployNotStarted'));
       }
@@ -3439,24 +3370,27 @@
     } catch {}
   }
 
-  function bindChooser() {
-    $('#browsePath').addEventListener('click', () => browse($('#pathInput').value));
-    $('#openPath').addEventListener('click', () => openDataset($('#pathInput').value));
-    $('#goParent').addEventListener('click', () => state.parentFolder && browse(state.parentFolder));
-    $('#pathInput').addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') browse(event.target.value);
-    });
-  }
-
   function bindReview() {
     $('#changeDataset').addEventListener('click', () => {
       pauseAll();
+      state.pendingAutoPlay = false;
+      state.qcPlaybackToken++;
+      signals.cancel();
+      releaseVideos();
       $('#review').classList.add('hidden');
       $('#chooser').classList.remove('hidden');
       onLeaveReview();
     });
     $('#search').addEventListener('input', applyFilters);
     $('#stateFilter').addEventListener('change', applyFilters);
+    $('#undoDecision').addEventListener('click', undoDecision);
+    $('#episodePager').addEventListener('click', event => {
+      const button = event.target.closest('[data-page]');
+      if (button) {
+        renderEpisodeList(Number(button.dataset.page));
+        $('#episodeList').scrollTop = 0;
+      }
+    });
     $('#episodeList').addEventListener('click', (event) => {
       const button = event.target.closest('[data-episode]');
       if (button) selectEpisode(Number(button.dataset.episode));
@@ -3473,113 +3407,6 @@
     $('#saveProgress').addEventListener('click', saveProgress);
     $('#loadProgress').addEventListener('click', loadProgress);
     $('#createDataset').addEventListener('click', createDataset);
-    $('#closeExport')?.addEventListener('click', closeExportDialog);
-    $('#cancelExport')?.addEventListener('click', closeExportDialog);
-    $('#startExport')?.addEventListener('click', startExport);
-    $('#exportTarget')?.addEventListener('change', () => {
-      if (state.exportContext && !state.exportContext.outputTouched) {
-        $('#exportOutput').value = suggestedExportPath($('#exportTarget').value);
-      }
-      renderExportDialog();
-    });
-    $('#exportMediaMode')?.addEventListener('change', renderExportDialog);
-    $('#exportCopyLabels')?.addEventListener('change', renderExportDialog);
-    $('#exportIncludeReview')?.addEventListener('change', renderExportDialog);
-    $('#exportOutput')?.addEventListener('input', () => {
-      if (state.exportContext) {
-        state.exportContext.outputTouched = true;
-        state.exportContext.chosenDirectory = null;
-      }
-      renderExportDialog();
-    });
-    $('#browseExportOutput')?.addEventListener('click', openExportPathBrowser);
-    $('#exportBrowserParent')?.addEventListener('click', () => {
-      const parent = state.exportContext?.browserParent;
-      if (parent) browseExportDirectory(parent);
-    });
-    $('#useExportDirectory')?.addEventListener('click', useCurrentExportDirectory);
-    $('#exportBrowserList')?.addEventListener('click', (event) => {
-      const button = event.target.closest('[data-export-directory]');
-      if (button) browseExportDirectory(button.dataset.exportDirectory);
-    });
-    $('#closeAutoFilter')?.addEventListener('click', closeAutoFilterDialog);
-    $('#closeAutoFilter2')?.addEventListener('click', closeAutoFilterDialog);
-    $('#openAutoFilter')?.addEventListener('click', openAutoFilterDialog);
-    $('#startQcScan')?.addEventListener('click', startQcScan);
-    $('#refreshQcJobs')?.addEventListener('click', refreshQcJobs);
-    $('#pauseQcScan')?.addEventListener('click', () => controlQcScan('pause'));
-    $('#resumeQcScan')?.addEventListener('click', () => controlQcScan('resume'));
-    $('#cancelQcScan')?.addEventListener('click', () => controlQcScan('cancel'));
-    $('#qcHistory')?.addEventListener('change', () => {
-      const id = $('#qcHistory').value;
-      if (id) selectQcJob(id);
-    });
-    $('#applyQcFilters')?.addEventListener('click', () => queryQcEpisodes(0));
-    $('#qcSearch')?.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') queryQcEpisodes(0);
-    });
-    $('#qcIssueFilters')?.addEventListener('change', () => queryQcEpisodes(0));
-    $('#qcEpisodeTable')?.addEventListener('click', onQcEpisodeTableClick);
-    $('#qcEpisodeDetail')?.addEventListener('click', onQcDetailClick);
-    $('#qcEvidencePanel')?.addEventListener('click', onQcInlineClick);
-    $('#qcTimelineOverlay')?.addEventListener('click', onQcInlineClick);
-    $('#qcPagination')?.addEventListener('click', onQcPaginationClick);
-    $('#exportQcSelection')?.addEventListener('click', exportQcSelection);
-    $('#downloadQcEpisodes')?.addEventListener('click', () => downloadQcReport('episodes'));
-    $('#downloadQcFindings')?.addEventListener('click', () => downloadQcReport('findings'));
-    $('#closeConvert')?.addEventListener('click', closeConvertDialog);
-    $('#startConvert')?.addEventListener('click', startConvert);
-    $('#convertTarget')?.addEventListener('change', renderConvertFidelity);
-    $('#closeMerge')?.addEventListener('click', closeMergeDialog);
-    $('#addMergeSource')?.addEventListener('click', addMergeSourceFromInput);
-    $('#mergeSourceInput')?.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') addMergeSourceFromInput();
-    });
-    $('#browseMergeSource')?.addEventListener('click', openMergePathBrowser);
-    $('#mergeBrowserParent')?.addEventListener('click', () => {
-      const parent = state.mergeContext?.browserParent;
-      if (parent) browseMergeDirectory(parent);
-    });
-    $('#mergeBrowserList')?.addEventListener('click', (event) => {
-      const add = event.target.closest('[data-merge-add-path]');
-      if (add) return addMergeSource(add.dataset.mergeAddPath);
-      const browse = event.target.closest('[data-merge-browse-path]');
-      if (browse) browseMergeDirectory(browse.dataset.mergeBrowsePath);
-    });
-    $('#mergeSourceList')?.addEventListener('click', onMergeSourceAction);
-    $('#mergeOutput')?.addEventListener('input', () => {
-      if (state.mergeContext) state.mergeContext.outputTouched = true;
-      renderMergeDialog();
-    });
-    $('#startMerge')?.addEventListener('click', startMerge);
-    $('#refreshConvertJobs')?.addEventListener('click', () => refreshConvertJobs().catch(() => {}));
-    $('#toggleConvertJobs')?.addEventListener('click', () => {
-      $('#convertJobDock')?.classList.toggle('collapsed');
-    });
-    $('#convertJobList')?.addEventListener('click', async (event) => {
-      const cancelButton = event.target.closest('[data-cancel-job]');
-      if (cancelButton) {
-        const jobId = cancelButton.dataset.cancelJob;
-        if (!jobId) return;
-        try {
-          await api(`/api/convert/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: '{}' });
-          await refreshConvertJobs();
-        } catch (error) {
-          showToast(error.message, true);
-        }
-        return;
-      }
-      const button = event.target.closest('[data-dismiss-job]');
-      if (!button) return;
-      const jobId = button.dataset.dismissJob;
-      if (!jobId) return;
-      try {
-        await api(`/api/convert/jobs/${encodeURIComponent(jobId)}/dismiss`, { method: 'POST', body: '{}' });
-        await refreshConvertJobs();
-      } catch (error) {
-        showToast(error.message, true);
-      }
-    });
     $('#saveEpisodeLabel')?.addEventListener('click', saveEpisodeLabel);
     $('#intervalBreakpoint')?.addEventListener('click', addIntervalBreakpoint);
     $('#undoBreakpoint')?.addEventListener('click', undoIntervalBreakpoint);
@@ -3624,41 +3451,20 @@
     $$('#workspaceTabs [data-mode]').forEach((button) => {
       button.addEventListener('click', () => setWorkspaceMode(button.dataset.mode));
     });
-    setWorkspaceMode(state.workspaceMode || 'browse');
+    // Keep the saved review mode intact until a dataset is actually opened.
     $$('[data-state]').forEach((button) => button.addEventListener('click', () => setDecision(button.dataset.state)));
     $$('[data-bulk]').forEach((button) => button.addEventListener('click', () => bulkSet(button.dataset.bulk)));
     document.addEventListener('keydown', onKeyDown);
   }
 
   function setWorkspaceMode(mode) {
-    const allowed = new Set(['browse', 'annotate', 'filter', 'convert', 'merge']);
-    const next = allowed.has(mode) ? mode : 'browse';
-    // Convert and merge are actions: open a dialog and stay on the prior work mode.
-    if (next === 'convert') {
-      if (state.dataset) {
-        openConvertDialog(state.dataset.path, state.dataset.format || null);
-      } else {
-        showToast(t('needConvertDataset'), true);
-      }
-      const fallback = state.workspaceMode && !['convert', 'merge'].includes(state.workspaceMode)
-        ? state.workspaceMode
-        : 'browse';
-      applyWorkspaceMode(fallback);
+    if (mode === 'convert' || mode === 'merge') {
+      if (!state.dataset) return showToast(t(mode === 'convert' ? 'needConvertDataset' : 'needMergeDataset'), true);
+      if (mode === 'convert') openConvertDialog(state.dataset.path, state.dataset.format || null);
+      else openMergeDialog(state.dataset.path);
       return;
     }
-    if (next === 'merge') {
-      if (state.dataset) {
-        openMergeDialog(state.dataset.path);
-      } else {
-        showToast(t('needMergeDataset'), true);
-      }
-      const fallback = state.workspaceMode && !['convert', 'merge'].includes(state.workspaceMode)
-        ? state.workspaceMode
-        : 'browse';
-      applyWorkspaceMode(fallback);
-      return;
-    }
-    applyWorkspaceMode(next);
+    applyWorkspaceMode(['annotate', 'filter'].includes(mode) ? mode : 'browse');
   }
 
   function applyWorkspaceMode(next) {
@@ -3681,122 +3487,63 @@
     try { localStorage.setItem('embody-workspace-mode', next); } catch {}
   }
 
-  function formatDatasetBrief(brief) {
-    if (!brief) return '';
-    const parts = [];
-    if (brief.totalEpisodes != null) parts.push(t('briefEpisodes', { n: brief.totalEpisodes }));
-    if (brief.totalFrames != null) parts.push(t('briefFrames', { n: Number(brief.totalFrames).toLocaleString() }));
-    if (brief.fps != null) parts.push(`${brief.fps} FPS`);
-    if (brief.robotType) parts.push(String(brief.robotType));
-    if (brief.labels) parts.push(t('briefLabels', { n: brief.labels.labelCount, m: brief.labels.labeledEpisodes }));
-    return parts.join(' · ');
-  }
+  const signals = latestRequest();
+  const datasetRead = latestRequest();
 
-  async function browse(path) {
-    setBusy(true, t('readingRemote'), path);
-    try {
-      const result = await api(`/api/list?path=${encodeURIComponent(path)}`);
-      state.currentFolder = result.path;
-      state.parentFolder = result.parent;
-      $('#pathInput').value = result.path;
-      $('#goParent').disabled = !result.parent;
-      const fmtLabel = result.formatLabel || '';
-      const rootBrief = formatDatasetBrief(result.brief);
-      $('#folderInfo').innerHTML = result.isDataset
-        ? `<span class="dataset-badge">${escapeHtml(t('currentIsDataset'))} · ${escapeHtml(fmtLabel || t('recognized'))}${rootBrief ? ` · ${escapeHtml(rootBrief)}` : ''}</span>`
-        : `<span>${escapeHtml(t('entriesCount', { n: result.entries.length }))}</span>`;
-      $('#folderList').innerHTML = [
-        result.isDataset ? `<div class="folder dataset current">
-            <button class="folder-main" data-open="${escapeAttr(result.path)}">
-              <span class="folder-icon">DS</span>
-              <span><strong>${escapeHtml(t('openCurrentDataset'))}</strong><small>${escapeHtml(fmtLabel)} · ${escapeHtml(result.path)}</small></span>
-            </button>
-            <div class="folder-actions">
-              <button class="folder-convert" data-convert="${escapeAttr(result.path)}" data-format="${escapeAttr(result.format || '')}">${escapeHtml(t('convertFormat'))}</button>
-            </div>
-          </div>` : '',
-        ...result.entries.map((entry) => {
-          const entryBrief = entry.isDataset ? formatDatasetBrief(entry.brief) : '';
-          const entryKind = entry.isDataset
-            ? `${escapeHtml(entry.formatLabel || t('dataset'))}${entryBrief ? ` · ${escapeHtml(entryBrief)}` : ''}`
-            : (entry.isDir === false ? escapeHtml(t('file')) : escapeHtml(t('directory')));
-          return `
-          <div class="folder ${entry.isDataset ? 'dataset' : ''}">
-            <button class="folder-main" data-${entry.isDataset || entry.isDir === false ? 'open' : 'browse'}="${escapeAttr(entry.path)}">
-              <span class="folder-icon">${entry.isDataset ? 'DS' : (entry.isDir === false ? 'FIL' : '▰')}</span>
-              <span><strong>${escapeHtml(entry.name)}</strong><small>${entryKind}</small></span>
-            </button>
-            ${entry.isDataset ? `<div class="folder-actions">
-              <button class="folder-convert" data-convert="${escapeAttr(entry.path)}" data-format="${escapeAttr(entry.format || '')}">${escapeHtml(t('convertFormat'))}</button>
-            </div>` : ''}
-          </div>`;
-        })
-      ].join('') || `<div class="empty">${escapeHtml(t('emptyFolder'))}</div>`;
-      $$('[data-browse]').forEach((button) => button.addEventListener('click', () => browse(button.dataset.browse)));
-      $$('[data-open]').forEach((button) => button.addEventListener('click', () => openDataset(button.dataset.open)));
-      $$('[data-convert]').forEach((button) => button.addEventListener('click', (event) => {
-        event.stopPropagation();
-        openConvertDialog(button.dataset.convert, button.dataset.format || null);
-      }));
-    } catch (error) {
-      showToast(error.message, true);
-    } finally {
-      setBusy(false);
-    }
+  function updateLabels(doc) {
+    state.labels = window.EmbodyReview.indexLabels(doc.labels || []);
+    state.labelsPath = doc.path || null;
   }
 
   async function openDataset(path) {
+    const request = datasetRead.start();
     setBusy(true, t('readingMeta'), path);
     try {
-      resetQcVisualization();
-      state.dataset = await api('/api/inspect', { method: 'POST', body: JSON.stringify({ dataset: path }) });
-      state.episodeByIndex = new Map(state.dataset.episodes.map((episode) => [episode.episodeIndex, episode]));
-      state.states = normalizeStates(loadLocalStates(state.dataset.path));
-      state.quarantineReasons = normalizeQuarantineReasons(loadLocalQuarantineReasons(state.dataset.path));
-      state.filtered = state.dataset.episodes;
-      state.labels = [];
-      state.labelPresets = [];
+      const dataset = await api('/api/inspect', {
+        method: 'POST', body: JSON.stringify({ dataset: path }), signal: request.signal,
+      });
+      if (!request.current()) return;
+      if (!dataset.episodes?.length) throw new Error(t('emptyDataset'));
+      let labels = {};
       try {
-        const labelDoc = await api('/api/labels/load', { method: 'POST', body: JSON.stringify({ dataset: state.dataset.path }) });
-        state.labels = labelDoc.labels || [];
-        state.labelPresets = labelDoc.presets || [];
-        state.labelsPath = labelDoc.path;
-      } catch {}
-      $('#datasetName').textContent = `${state.dataset.name} · ${state.dataset.formatLabel || state.dataset.format || ''}`;
-      $('#datasetPath').textContent = state.dataset.path;
+        labels = await api('/api/labels/load', {
+          method: 'POST', body: JSON.stringify({ dataset: dataset.path }), signal: request.signal,
+        });
+      } catch (error) {
+        if (!request.current()) return;
+        showToast(t('labelLoadError', { msg: error.message }), true);
+      }
+      if (!request.current()) return;
+      resetQcVisualization();
+      state.dataset = dataset;
+      state.episodeByIndex = new Map(dataset.episodes.map(episode => [episode.episodeIndex, episode]));
+      state.currentEpisode = null;
+      state.progressPath = '';
+      state.states = normalizeStates(loadLocalStates(dataset.path));
+      state.quarantineReasons = normalizeQuarantineReasons(loadLocalQuarantineReasons(dataset.path));
+      state.review = window.EmbodyReview.createReview(dataset.episodes, getState);
+      updateLabels(labels);
+      $('#search').value = '';
+      $('#stateFilter').value = 'all';
+      $('#episodeList').scrollTop = 0;
+      setLastEdit(null);
+      $('#datasetName').textContent = `${dataset.name} · ${dataset.formatLabel || dataset.format || ''}`;
+      $('#datasetPath').textContent = dataset.path;
       $('#chooser').classList.add('hidden');
       $('#review').classList.remove('hidden');
       onEnterReview();
-      try {
-        const savedMode = localStorage.getItem('embody-workspace-mode');
-        applyWorkspaceMode(savedMode && savedMode !== 'convert' ? savedMode : 'browse');
-      } catch {
-        applyWorkspaceMode('browse');
-      }
+      let mode;
+      try { mode = localStorage.getItem('embody-workspace-mode'); } catch {}
+      applyWorkspaceMode(['annotate', 'filter'].includes(mode) ? mode : 'browse');
       renderSummary();
       renderEpisodeList();
-      selectEpisode(state.dataset.episodes[0]?.episodeIndex);
-      loadLatestQcVisualization().catch(() => {});
+      selectEpisode(dataset.episodes[0].episodeIndex);
+      loadLatestQcVisualization().catch(error => showToast(error.message, true));
     } catch (error) {
-      showToast(error.message, true);
+      if (request.current()) showToast(error.message, true);
     } finally {
-      setBusy(false);
+      if (request.current()) setBusy(false);
     }
-  }
-
-  function labelStats() {
-    const labels = state.labels || [];
-    const episodes = new Set();
-    const tagCounts = new Map();
-    labels.forEach((item) => {
-      const idx = Number(item.episode_index);
-      if (Number.isInteger(idx)) episodes.add(idx);
-      (item.tags || []).forEach((tag) => tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1));
-    });
-    const topTags = [...tagCounts.entries()]
-      .sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])))
-      .slice(0, 5);
-    return { total: labels.length, episodes: episodes.size, topTags };
   }
 
   function formatTotalDuration(frames, fps) {
@@ -3808,24 +3555,16 @@
   }
 
   function renderSummary() {
-    const counts = { pass: 0, quarantine: 0, review: 0 };
-    state.dataset.episodes.forEach((episode) => counts[getState(episode.episodeIndex)]++);
+    const { counts, sortedTasks } = state.review;
     const reviewed = counts.pass + counts.quarantine;
     const percent = state.dataset.totalEpisodes ? Math.round(reviewed / state.dataset.totalEpisodes * 100) : 0;
     const cameras = state.dataset.videoKeys || [];
-    const stats = labelStats();
+    const stats = state.labels;
     const features = state.dataset.features || {};
 
-    // Distinct task strings with episode counts.
-    const taskCounts = new Map();
-    state.dataset.episodes.forEach((episode) => (episode.tasks || []).forEach((task) => {
-      const text = String(task || '').trim();
-      if (text) taskCounts.set(text, (taskCounts.get(text) || 0) + 1);
-    }));
-    const sortedTasks = [...taskCounts.entries()].sort((a, b) => b[1] - a[1]);
     const shownTasks = sortedTasks.slice(0, 3);
     const tasksCell = shownTasks.length
-      ? `<div class="summary-tags" data-tip="${escapeAttr(sortedTasks.map(([task, n]) => `${task} × ${n}`).join('\n'))}"><span>${escapeHtml(t('topTasksLabel'))}</span><div class="summary-tag-list">${shownTasks.map(([task, n]) => `<em class="summary-tag summary-task">${escapeHtml(task)}${taskCounts.size > 1 ? ` × ${n}` : ''}</em>`).join('')}${sortedTasks.length > shownTasks.length ? `<em class="summary-tag muted">${escapeHtml(t('moreTasks', { n: sortedTasks.length }))}</em>` : ''}</div></div>`
+      ? `<div class="summary-tags" data-tip="${escapeAttr(sortedTasks.slice(0, 20).map(([task, n]) => `${task} × ${n}`).join('\n'))}"><span>${escapeHtml(t('topTasksLabel'))}</span><div class="summary-tag-list">${shownTasks.map(([task, n]) => `<em class="summary-tag summary-task">${escapeHtml(task)}${sortedTasks.length > 1 ? ` × ${n}` : ''}</em>`).join('')}${sortedTasks.length > shownTasks.length ? `<em class="summary-tag muted">${escapeHtml(t('moreTasks', { n: sortedTasks.length }))}</em>` : ''}</div></div>`
       : '';
 
     // action / state dimensionality with joint names on hover.
@@ -3886,20 +3625,19 @@
     return { text: parts.join(' · '), tags, success: episodeLevel?.success };
   }
 
-  function groupLabelsByEpisode() {
-    const map = new Map();
-    (state.labels || []).forEach((item) => {
-      const idx = Number(item.episode_index);
-      if (!Number.isInteger(idx)) return;
-      if (!map.has(idx)) map.set(idx, []);
-      map.get(idx).push(item);
-    });
-    return map;
+  function syncNavigation() {
+    $('#previousEpisode').disabled = state.review.adjacent(state.currentEpisode, -1) == null;
+    $('#nextEpisode').disabled = state.review.adjacent(state.currentEpisode, 1) == null;
   }
 
-  function renderEpisodeList() {
-    const labelsByEpisode = groupLabelsByEpisode();
-    $('#episodeList').innerHTML = state.filtered.map((episode) => {
+  function renderEpisodeList(page) {
+    const view = state.review.view(page);
+    window.EmbodyUtils.renderPager($('#episodePager'), view, t);
+    $('#bulkScope').textContent = t('bulkScope', { n: view.total });
+    $$('[data-bulk]').forEach(button => { button.disabled = !view.total; });
+    syncNavigation();
+    const labelsByEpisode = state.labels.byEpisode;
+    $('#episodeList').innerHTML = view.items.map(episode => {
       const decision = getState(episode.episodeIndex);
       const cssDecision = decision === 'pass' ? 'keep' : decision === 'quarantine' ? 'exclude' : 'pending';
       const selected = state.currentEpisode === episode.episodeIndex ? ' selected' : '';
@@ -3925,11 +3663,17 @@
         ${quarantineReasonLine}
       </button>`;
     }).join('') || `<div class="empty">${escapeHtml(t('noMatchingEpisode'))}</div>`;
+    loadQcEpisodeOverview(view.items);
   }
 
   function selectEpisode(index) {
-    if (!Number.isInteger(index)) return;
+    if (!state.episodeByIndex.has(index)) return;
     pauseAll();
+    state.trajectory = null;
+    state.trajectoryEpisode = null;
+    trajLayer.key = '';
+    state.timelineDragging = false;
+    state.resumeAfterSeek = false;
     setEpisodeReady(false, t('bufferingEpisode'));
     const previousIndex = state.currentEpisode;
     state.currentEpisode = index;
@@ -3953,10 +3697,17 @@
     if (Number.isInteger(previousIndex)) {
       $('#episodeList').querySelector(`[data-episode="${previousIndex}"]`)?.classList.remove('selected');
     }
+    const previousPage = state.review.view().page;
+    state.review.reveal(nextIndex);
+    if (state.review.view().page !== previousPage) renderEpisodeList();
+    syncNavigation();
     const nextButton = $('#episodeList').querySelector(`[data-episode="${nextIndex}"]`);
     nextButton?.classList.add('selected');
     if (nextButton && !isElementVisibleInList(nextButton, $('#episodeList'))) {
-      nextButton.scrollIntoView({ block: 'nearest' });
+      const list = $('#episodeList');
+      const item = nextButton.getBoundingClientRect();
+      const box = list.getBoundingClientRect();
+      list.scrollTop += item.top < box.top ? item.top - box.top : item.bottom - box.bottom;
     }
   }
 
@@ -3976,7 +3727,7 @@
     if (!episode) return;
     const decision = getState(episode.episodeIndex);
     const prompt = episodePrompt(episode) || t('noTask');
-    const labelInfo = episodeLabelSummary(episode.episodeIndex, groupLabelsByEpisode());
+    const labelInfo = episodeLabelSummary(episode.episodeIndex, state.labels.byEpisode);
     const labelFacts = labelInfo
       ? `<span class="label-fact ${labelInfo.success === false ? 'warning' : ''}" data-tip="${escapeAttr([labelInfo.text, ...labelInfo.tags].join('\n'))}">${escapeHtml(labelInfo.text)}</span>${labelInfo.tags.slice(0, 4).map((tag) => `<span class="label-fact-tag">${escapeHtml(tag)}</span>`).join('')}${labelInfo.tags.length > 4 ? `<span class="label-fact-tag" data-tip="${escapeAttr(labelInfo.tags.slice(4).join('\n'))}">+${labelInfo.tags.length - 4}</span>` : ''}`
       : '';
@@ -4001,24 +3752,20 @@
         ${quarantineReasonFact}
         <span class="decision-tag ${decision === 'pass' ? 'keep' : decision === 'quarantine' ? 'exclude' : 'pending'}">${stateLabel(decision)}</span>
       </div>`;
-    const promptEl = $('#episodePrompt');
-    if (promptEl) promptEl.textContent = prompt || '—';
     syncDecisionBar(decision);
   }
 
   async function loadEpisodeSignals(episode) {
     if (!episode || !state.dataset) return;
+    const request = signals.start();
     const episodeIndex = episode.episodeIndex;
-    const prompt = episodePrompt(episode) || '—';
-    const promptEl = $('#episodePrompt');
-    if (promptEl) promptEl.textContent = prompt;
     $('#trajMeta').textContent = t('trajLoading');
     $('#trajDimToggles') && ($('#trajDimToggles').innerHTML = '');
     $('#trajReadout') && ($('#trajReadout').textContent = '');
     drawTrajectory(null, 0);
     try {
-      const result = await api(`/api/timeseries?dataset=${encodeURIComponent(state.dataset.path)}&episode=${episodeIndex}&maxPoints=1200`);
-      if (state.currentEpisode !== episodeIndex) return;
+      const result = await api(`/api/timeseries?dataset=${encodeURIComponent(state.dataset.path)}&episode=${episodeIndex}&maxPoints=1200`, { signal: request.signal });
+      if (!request.current()) return;
       const series = result.series || {};
       const eefKeys = Object.keys(series).filter((key) => key.startsWith('eef.'));
       let action = series.action || null;
@@ -4054,7 +3801,7 @@
         : t('trajEmpty');
       drawTrajectory(state.trajectory, Number($('#timeline').value) || 0);
     } catch (error) {
-      if (state.currentEpisode !== episodeIndex) return;
+      if (!request.current()) return;
       state.trajectory = null;
       state.trajVisible = null;
       state.trajectoryEpisode = episodeIndex;
@@ -4428,10 +4175,22 @@
     }
   }
 
+  function releaseVideos(root = $('#videoStrip')) {
+    root.querySelectorAll('video').forEach(video => {
+      video.dataset.disposed = '1';
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    });
+    root.replaceChildren();
+  }
+
   function renderVideosOptimized(episode) {
     cancelPreviewSeek();
     const entries = organizeCameras(episode.videos || {});
     const strip = $('#videoStrip');
+    strip.closest('.strip-wrap').classList.toggle('hidden', !entries.length);
+    $('#splitStrip').classList.toggle('hidden', !entries.length);
     const existingCards = Array.from(strip.querySelectorAll('.video-card'));
     const layoutMatches = existingCards.length === entries.length && existingCards.every((card, index) => (
       card.querySelector('video')?.dataset.cameraKey === entries[index].key
@@ -4440,6 +4199,7 @@
     let replaced = 0;
 
     if (!layoutMatches) {
+      releaseVideos(strip);
       strip.replaceChildren(...entries.map((entry, index) => createVideoCardOptimized(entry, index, 'auto')));
       replaced = entries.length;
     } else {
@@ -4453,6 +4213,7 @@
           currentVideo.dataset.end = String(entry.video.toTimestamp ?? '');
           reused++;
         } else {
+          releaseVideos(currentCard);
           currentCard.replaceWith(createVideoCardOptimized(entry, index, 'auto'));
           replaced++;
         }
@@ -4462,7 +4223,9 @@
     applyStripLayout(entries);
     resetTimeline(episode);
     seekAll(0);
-    if (reused === entries.length) {
+    if (!entries.length) {
+      setStatus(t('statusNoVideo'));
+    } else if (reused === entries.length) {
       setStatus(t('reusedShards'));
     } else if (reused > 0) {
       setStatus(t('reusedPartial', { reused, replaced }));
@@ -4536,6 +4299,7 @@
     video.addEventListener('canplaythrough', updateEpisodeReadiness);
     video.addEventListener('click', togglePlay);
     video.addEventListener('error', () => {
+      if (!video.isConnected) return;
       setEpisodeReady(false, t('videoLoadFailed'));
       card.classList.add('video-error');
       stateLabel.textContent = t('loadFailed');
@@ -4552,44 +4316,66 @@
   }
 
   function applyFilters() {
-    const query = $('#search').value.trim().toLowerCase();
-    const decision = $('#stateFilter').value;
-    state.filtered = state.dataset.episodes.filter((episode) => {
-      const text = `${episode.episodeIndex} ${episode.platformEpisodeId || ''} ${(episode.tasks || []).join(' ')}`.toLowerCase();
-      return (!query || text.includes(query))
-        && (decision === 'all' || getState(episode.episodeIndex) === decision);
-    });
+    state.review.filter($('#search').value, $('#stateFilter').value);
     renderEpisodeList();
+    $('#episodeList').scrollTop = 0;
   }
 
-  function setDecision(decision) {
-    if (state.workspaceMode !== 'filter') return;
-    if (!Number.isInteger(state.currentEpisode)) return;
-    const normalized = normalizeDecision(decision);
-    state.states[state.currentEpisode] = normalized;
-    if (normalized === 'quarantine') {
-      const reason = normalizeQuarantineReason($('#quarantineReason')?.value);
-      if (reason) state.quarantineReasons[state.currentEpisode] = reason;
-      else delete state.quarantineReasons[state.currentEpisode];
-    } else {
-      delete state.quarantineReasons[state.currentEpisode];
-    }
+  function setLastEdit(edit) {
+    state.lastEdit = edit;
+    $('#undoDecision').disabled = !edit;
+  }
+
+  function finishEdit(recount = false) {
+    state.review.refresh(recount);
     saveLocalStates();
     renderSummary();
     renderEpisodeHeader();
-    applyFilters();
+    renderEpisodeList();
+  }
+
+  function editDecisions(episodes, decision, reason) {
+    const changes = [];
+    for (const { episodeIndex: index } of episodes) {
+      const previous = getState(index);
+      const oldReason = getQuarantineReason(index);
+      const nextReason = decision === 'quarantine' ? reason ?? oldReason : '';
+      if (previous === decision && oldReason === nextReason) continue;
+      changes.push({ index, previous: state.states[index], oldReason });
+      state.review.decisionChanged(previous, decision);
+      state.states[index] = decision;
+      if (nextReason) state.quarantineReasons[index] = nextReason;
+      else delete state.quarantineReasons[index];
+    }
+    if (changes.length) {
+      setLastEdit(changes);
+      finishEdit();
+    }
+  }
+
+  function undoDecision() {
+    if (!state.lastEdit || state.workspaceMode !== 'filter') return;
+    for (const { index, previous, oldReason } of state.lastEdit) {
+      if (previous == null) delete state.states[index];
+      else state.states[index] = previous;
+      if (oldReason) state.quarantineReasons[index] = oldReason;
+      else delete state.quarantineReasons[index];
+    }
+    setLastEdit(null);
+    finishEdit(true);
+    showToast(t('bulkUndo'));
+  }
+
+  function setDecision(decision) {
+    if (state.workspaceMode !== 'filter' || !currentEpisode()) return;
+    const normalized = normalizeDecision(decision);
+    editDecisions([currentEpisode()], normalized, normalizeQuarantineReason($('#quarantineReason').value));
     flashDecision(normalized);
   }
 
   function updateCurrentQuarantineReason() {
-    if (state.workspaceMode !== 'filter' || !Number.isInteger(state.currentEpisode)) return;
-    if (getState(state.currentEpisode) !== 'quarantine') return;
-    const reason = normalizeQuarantineReason($('#quarantineReason')?.value);
-    if (reason) state.quarantineReasons[state.currentEpisode] = reason;
-    else delete state.quarantineReasons[state.currentEpisode];
-    saveLocalStates();
-    renderEpisodeHeader();
-    applyFilters();
+    if (state.workspaceMode !== 'filter' || !currentEpisode() || getState(state.currentEpisode) !== 'quarantine') return;
+    editDecisions([currentEpisode()], 'quarantine', normalizeQuarantineReason($('#quarantineReason').value));
   }
 
   let stampTimer = null;
@@ -4617,18 +4403,14 @@
   function bulkSet(decision) {
     if (state.workspaceMode !== 'filter') return;
     const normalized = normalizeDecision(decision);
-    state.filtered.forEach((episode) => {
-      state.states[episode.episodeIndex] = normalized;
-      if (normalized !== 'quarantine') delete state.quarantineReasons[episode.episodeIndex];
-    });
-    saveLocalStates();
-    renderSummary();
-    renderEpisodeHeader();
-    applyFilters();
-    showToast(t('bulkMarked', { n: state.filtered.length, label: stateLabel(normalized) }));
+    const matches = state.review.matches;
+    if (!matches.length) return;
+    editDecisions(matches, normalized);
+    showToast(t('bulkMarked', { n: matches.length, label: stateLabel(normalized) }));
   }
 
   async function saveProgress() {
+    const dataset = state.dataset;
     const suggested = state.progressPath || `${state.dataset.path}.review.json`;
     const target = prompt(t('saveProgressPrompt'), suggested);
     if (!target) return;
@@ -4641,1490 +4423,27 @@
           quarantineReasons: state.quarantineReasons,
         })
       });
+      if (state.dataset !== dataset) return;
       state.progressPath = result.path;
       showToast(t('progressSaved', { path: result.path }));
     } catch (error) { showToast(error.message, true); }
   }
 
   async function loadProgress() {
+    const dataset = state.dataset;
     const target = prompt(t('loadProgressPrompt'), state.progressPath || `${state.dataset.path}.review.json`);
     if (!target) return;
     try {
       const result = await api('/api/progress/load', { method: 'POST', body: JSON.stringify({ path: target }) });
+      if (state.dataset !== dataset) return;
       if (result.dataset && result.dataset !== state.dataset.path && !confirm(t('progressOtherDataset'))) return;
       state.states = normalizeStates(result.states || {});
       state.quarantineReasons = normalizeQuarantineReasons(result.quarantineReasons || {});
       state.progressPath = target;
-      saveLocalStates();
-      renderSummary();
-      applyFilters();
-      renderEpisodeHeader();
+      setLastEdit(null);
+      finishEdit(true);
       showToast(t('progressLoaded', { user: result.updatedBy || t('otherUser') }));
     } catch (error) { showToast(error.message, true); }
-  }
-
-  function resetQcVisualization() {
-    if (state.autoFilterPollTimer) clearTimeout(state.autoFilterPollTimer);
-    state.autoFilterPollTimer = null;
-    state.autoFilterJobId = null;
-    state.qcJobs = [];
-    state.qcSummary = null;
-    state.qcPage = null;
-    state.qcSelectedEpisode = null;
-    state.qcOverviewByEpisode = new Map();
-    state.qcDetailByEpisode = new Map();
-    state.qcActiveFindingId = null;
-    state.qcShowRejected = false;
-    state.qcPlaybackEnd = null;
-    state.qcPlaybackToken += 1;
-    state.qcCurrentJob = null;
-    state.qcLoadedScanId = null;
-    $('#qcTimelineOverlay') && ($('#qcTimelineOverlay').innerHTML = '');
-    renderQcInlineEvidence();
-  }
-
-  async function loadLatestQcVisualization() {
-    if (!state.dataset) return;
-    const datasetPath = state.dataset.path;
-    const result = await api(`/api/qc/scans?dataset=${encodeURIComponent(datasetPath)}`);
-    if (state.dataset?.path !== datasetPath) return;
-    state.qcJobs = result.jobs || [];
-    const latest = state.qcJobs.find((job) => job.status === 'completed');
-    if (!latest) {
-      renderQcInlineEvidence();
-      return;
-    }
-    await loadQcReport(latest.jobId);
-  }
-
-  async function loadQcEpisodeOverview(scanId) {
-    const overview = new Map();
-    let offset = 0;
-    let total = 0;
-    do {
-      const page = await api(`/api/qc/scans/${encodeURIComponent(scanId)}/episodes/query`, {
-        method: 'POST', body: JSON.stringify({ filters: { limit: 500, offset } }),
-      });
-      if (state.autoFilterJobId !== scanId) return;
-      (page.episodes || []).forEach((episode) => overview.set(Number(episode.episodeIndex), episode));
-      offset += (page.episodes || []).length;
-      total = Number(page.total || 0);
-      if (!(page.episodes || []).length) break;
-    } while (offset < total);
-    state.qcOverviewByEpisode = overview;
-    renderEpisodeList();
-    renderEpisodeHeader();
-  }
-
-  async function loadQcInlineEvidence(episodeIndex = state.currentEpisode, { force = false } = {}) {
-    if (!state.autoFilterJobId || !state.qcSummary || !Number.isInteger(episodeIndex)) {
-      renderQcInlineEvidence();
-      return;
-    }
-    if (!force && state.qcDetailByEpisode.has(episodeIndex)) {
-      if (state.currentEpisode === episodeIndex) renderQcInlineEvidence();
-      return;
-    }
-    const scanId = state.autoFilterJobId;
-    if (state.currentEpisode === episodeIndex) renderQcInlineEvidence(null, true);
-    try {
-      const detail = await api(`/api/qc/scans/${encodeURIComponent(scanId)}/episodes/${episodeIndex}`);
-      if (state.autoFilterJobId !== scanId) return;
-      state.qcDetailByEpisode.set(episodeIndex, detail);
-      if (state.currentEpisode === episodeIndex) renderQcInlineEvidence(detail);
-    } catch (error) {
-      if (state.currentEpisode === episodeIndex) renderQcInlineEvidence({ error: error.message });
-    }
-  }
-
-  function qcFindingBounds(finding) {
-    const start = finding?.adjustedStartS ?? finding?.startS;
-    const end = finding?.adjustedEndS ?? finding?.endS ?? start;
-    return {
-      start: start == null ? null : Number(start),
-      end: end == null ? null : Number(end),
-    };
-  }
-
-  function qcFindingCode(finding) {
-    return finding?.adjustedIssueCode || finding?.issueCode || 'QC';
-  }
-
-  function qcFindingSeverity(finding) {
-    return finding?.adjustedSeverity || finding?.severity || 'warning';
-  }
-
-  function qcFindingReviewLabel(status) {
-    if (status === 'confirmed') return t('qcReviewConfirmed');
-    if (status === 'rejected') return t('qcReviewRejected');
-    if (status === 'modified') return t('qcReviewModified');
-    return t('qcUnreviewed');
-  }
-
-  function visibleQcFindings(findings = []) {
-    return state.qcShowRejected
-      ? findings
-      : findings.filter((finding) => finding.reviewStatus !== 'rejected');
-  }
-
-  function qcRejectedToggle(findings = []) {
-    const count = findings.filter((finding) => finding.reviewStatus === 'rejected').length;
-    if (!count) return '';
-    const label = state.qcShowRejected
-      ? t('qcHideRejected')
-      : t('qcShowRejected', { n: count });
-    return `<button class="qc-show-rejected" data-qc-toggle-rejected aria-pressed="${state.qcShowRejected}">${escapeHtml(label)}</button>`;
-  }
-
-  function updateQcOverviewFromDetail(episodeIndex, detail) {
-    const findings = (detail?.findings || []).filter(
-      (finding) => finding.reviewStatus !== 'rejected',
-    );
-    const grouped = new Map();
-    findings.forEach((finding) => {
-      const issueCode = qcFindingCode(finding);
-      const severity = qcFindingSeverity(finding);
-      const key = `${issueCode}\u0000${severity}`;
-      const current = grouped.get(key) || { issueCode, severity, count: 0 };
-      current.count += 1;
-      grouped.set(key, current);
-    });
-    const apply = (episode) => {
-      if (!episode || Number(episode.episodeIndex) !== Number(episodeIndex)) return;
-      episode.findingCount = findings.length;
-      episode.issues = Array.from(grouped.values());
-    };
-    apply(state.qcOverviewByEpisode.get(Number(episodeIndex)));
-    (state.qcPage?.episodes || []).forEach(apply);
-    renderEpisodeList();
-    renderEpisodeHeader();
-    renderQcEpisodeTable();
-  }
-
-  async function saveQcFindingReview(findingId, reviewStatus) {
-    if (!findingId || !['unreviewed', 'confirmed', 'rejected'].includes(reviewStatus)) return;
-    const changed = [];
-    state.qcDetailByEpisode.forEach((detail, episodeIndex) => {
-      const finding = detail?.findings?.find((item) => item.findingId === findingId);
-      if (!finding) return;
-      changed.push({ episodeIndex, detail, finding, previous: finding.reviewStatus || 'unreviewed' });
-      finding.reviewStatus = reviewStatus;
-      updateQcOverviewFromDetail(episodeIndex, detail);
-    });
-    if (reviewStatus === 'rejected' && !state.qcShowRejected) state.qcActiveFindingId = null;
-    const rerender = () => {
-      if (changed.some((item) => item.episodeIndex === state.currentEpisode)) renderQcInlineEvidence();
-      const selected = changed.find((item) => item.episodeIndex === state.qcSelectedEpisode);
-      if (selected) renderQcEpisodeDetail(selected.detail);
-    };
-    rerender();
-    try {
-      await api(`/api/qc/scans/${encodeURIComponent(state.autoFilterJobId)}/findings/${encodeURIComponent(findingId)}/review`, {
-        method: 'POST', body: JSON.stringify({ reviewStatus }),
-      });
-      state.qcSummary = await api(`/api/qc/scans/${encodeURIComponent(state.autoFilterJobId)}/summary`);
-      renderQcSummary();
-      await queryQcEpisodes(state.qcOffset);
-      showToast(t('qcReviewSaved', { status: qcFindingReviewLabel(reviewStatus) }));
-    } catch (error) {
-      changed.forEach((item) => {
-        item.finding.reviewStatus = item.previous;
-        updateQcOverviewFromDetail(item.episodeIndex, item.detail);
-      });
-      rerender();
-      showToast(error.message, true);
-    }
-  }
-
-  function qcFindingWhere(finding) {
-    return [finding?.cameraKey, finding?.signalKey].filter(Boolean).join(' · ');
-  }
-
-  function renderQcTimeline(findings = []) {
-    const host = $('#qcTimelineOverlay');
-    const episode = currentEpisode();
-    if (!host || !episode || !state.qcSummary) {
-      if (host) host.innerHTML = '';
-      return;
-    }
-    const duration = Math.max(0.001, Number(episode.duration || 0));
-    host.innerHTML = visibleQcFindings(findings).map((finding) => {
-      const { start, end } = qcFindingBounds(finding);
-      if (start == null) return '';
-      const safeStart = Math.max(0, Math.min(duration, start));
-      const safeEnd = Math.max(safeStart, Math.min(duration, end ?? start));
-      const left = safeStart / duration * 100;
-      const width = Math.max(0.35, (safeEnd - safeStart) / duration * 100);
-      const severity = qcFindingSeverity(finding);
-      const rejected = finding.reviewStatus === 'rejected' ? ' rejected' : '';
-      const active = state.qcActiveFindingId === finding.findingId ? ' active' : '';
-      const label = `${qcFindingCode(finding)} · ${safeStart.toFixed(2)}s–${safeEnd.toFixed(2)}s`;
-      return `<button class="qc-timeline-segment ${escapeAttr(severity)}${rejected}${active}" style="left:${left.toFixed(4)}%;width:max(7px,${width.toFixed(4)}%)" data-qc-inline-play data-finding="${escapeAttr(finding.findingId)}" data-start="${safeStart}" data-end="${safeEnd}" aria-label="${escapeAttr(label)}" data-tip="${escapeAttr(label)}"></button>`;
-    }).join('');
-  }
-
-  function renderQcInlineEvidence(explicitDetail = null, loading = false) {
-    const panel = $('#qcEvidencePanel');
-    if (!panel) return;
-    if (!state.qcSummary) {
-      renderQcTimeline([]);
-      const running = ['queued', 'running', 'paused'].includes(state.qcCurrentJob?.status);
-      const message = running
-        ? `${statusLabel(state.qcCurrentJob.status)} · ${Math.round(Number(state.qcCurrentJob.progress || 0) * 100)}%`
-        : t('qcInlineEmpty');
-      panel.innerHTML = `<div class="qc-evidence-empty"><div><strong>${escapeHtml(t('qcInlineTitle'))}</strong><span>${escapeHtml(message)}</span></div><button data-open-qc>${escapeHtml(t('qcInlineConfigure'))}</button></div>`;
-      return;
-    }
-    if (loading) {
-      renderQcTimeline([]);
-      panel.innerHTML = `<div class="qc-evidence-empty"><div><strong>${escapeHtml(t('qcInlineTitle'))}</strong><span>${escapeHtml(t('qcInlineLoading'))}</span></div></div>`;
-      return;
-    }
-    const detail = explicitDetail || state.qcDetailByEpisode.get(state.currentEpisode);
-    if (!detail || detail.error) {
-      renderQcTimeline([]);
-      panel.innerHTML = `<div class="qc-evidence-empty"><div><strong>${escapeHtml(t('qcInlineTitle'))}</strong><span>${escapeHtml(detail?.error || t('qcInlineLoading'))}</span></div></div>`;
-      return;
-    }
-    const episode = detail.episode || {};
-    const allFindings = detail.findings || [];
-    const findings = visibleQcFindings(allFindings);
-    const intervals = findings.filter((finding) => qcFindingBounds(finding).start != null);
-    const whole = findings.length - intervals.length;
-    if (state.qcActiveFindingId && !findings.some((finding) => finding.findingId === state.qcActiveFindingId)) {
-      state.qcActiveFindingId = null;
-    }
-    renderQcTimeline(intervals);
-    const cards = findings.map((finding) => {
-      const { start, end } = qcFindingBounds(finding);
-      const range = start == null ? t('qcWholeEpisode') : `${start.toFixed(2)}s – ${(end ?? start).toFixed(2)}s`;
-      const where = qcFindingWhere(finding);
-      const severity = qcFindingSeverity(finding);
-      const active = state.qcActiveFindingId === finding.findingId ? ' active' : '';
-      const reviewed = finding.reviewStatus === 'confirmed' || finding.reviewStatus === 'rejected'
-        ? ` ${finding.reviewStatus}` : '';
-      return `<button class="qc-evidence-card ${escapeAttr(severity)}${active}${reviewed}" data-qc-select-finding="${escapeAttr(finding.findingId)}">
-        <i class="qc-evidence-dot"></i><span><strong>${escapeHtml(qcFindingCode(finding))}</strong><small>${escapeHtml(range)}${where ? ` · ${escapeHtml(where)}` : ''}</small></span>
-      </button>`;
-    }).join('');
-    const selected = findings.find((finding) => finding.findingId === state.qcActiveFindingId);
-    let selectedHtml = '';
-    if (selected) {
-      const { start, end } = qcFindingBounds(selected);
-      const confidence = Math.round(Number(selected.confidence || 0) * 100);
-      const where = qcFindingWhere(selected);
-      const reviewStatus = selected.reviewStatus || 'unreviewed';
-      const reviewActions = reviewStatus === 'rejected'
-        ? `<button class="qc-review-choice" data-qc-inline-review="unreviewed" data-finding="${escapeAttr(selected.findingId)}">${escapeHtml(t('qcRestoreRejected'))}</button>`
-        : `<button class="qc-review-choice confirmed${reviewStatus === 'confirmed' ? ' active' : ''}" data-qc-inline-review="confirmed" data-finding="${escapeAttr(selected.findingId)}" aria-pressed="${reviewStatus === 'confirmed'}">${escapeHtml(t('qcConfirmIssue'))}</button>
-          <button class="qc-review-choice rejected" data-qc-inline-review="rejected" data-finding="${escapeAttr(selected.findingId)}" aria-pressed="false">${escapeHtml(t('qcRejectIssue'))}</button>`;
-      selectedHtml = `<div class="qc-evidence-detail">
-        <div><p>${escapeHtml(selected.explanation || qcFindingCode(selected))}</p><div class="qc-evidence-detail-meta">${escapeHtml(t('qcInlineConfidence', { n: confidence }))}${where ? ` · ${escapeHtml(where)}` : ''} · ${escapeHtml(qcFindingSeverity(selected))}</div></div>
-        <div class="qc-evidence-detail-actions">
-          ${start == null ? '' : `<button class="primary" data-qc-inline-play data-finding="${escapeAttr(selected.findingId)}" data-start="${start}" data-end="${end ?? start}">▶ ${escapeHtml(t('qcInlinePlay'))}</button>`}
-          ${reviewActions}
-          <span class="qc-review-state review-${escapeAttr(reviewStatus)}">${escapeHtml(qcFindingReviewLabel(reviewStatus))}</span>
-        </div>
-        <details class="qc-evidence-raw"><summary>${escapeHtml(t('qcMetrics'))}</summary><pre>${escapeHtml(JSON.stringify({ metrics: selected.metrics, threshold: selected.threshold }, null, 2))}</pre></details>
-      </div>`;
-    }
-    const countText = intervals.length ? t('qcInlineSegments', { n: intervals.length }) : t('qcInlineClean');
-    const wholeText = whole ? ` · ${t('qcInlineWholeIssues', { n: whole })}` : '';
-    panel.innerHTML = `<div class="qc-evidence-head"><div><div class="qc-evidence-title"><strong>${escapeHtml(t('qcInlineTitle'))}</strong><span>${escapeHtml(countText + wholeText)}</span><span class="qc-status ${escapeAttr(episode.integrityStatus || '')}">${escapeHtml(episode.integrityStatus === 'invalid' ? t('qcInvalid') : t('qcValid'))}</span>${qcRejectedToggle(allFindings)}</div><div class="qc-evidence-hint">${escapeHtml(t('qcInlineHint'))}</div></div><div class="qc-evidence-score"><span>${escapeHtml(t('qualityScore'))} <b>${Number(episode.qualityScore || 0).toFixed(1)}</b></span><span>${escapeHtml(t('qcAverageUsable'))} <b>${Number(episode.usableRatio || 0).toFixed(1)}%</b></span></div></div>${cards ? `<div class="qc-evidence-cards">${cards}</div>` : ''}${selectedHtml}`;
-  }
-
-  async function onQcInlineClick(event) {
-    const toggleRejected = event.target.closest('[data-qc-toggle-rejected]');
-    if (toggleRejected) {
-      state.qcShowRejected = !state.qcShowRejected;
-      if (!state.qcShowRejected) state.qcActiveFindingId = null;
-      renderQcInlineEvidence();
-      const selectedDetail = state.qcDetailByEpisode.get(state.qcSelectedEpisode);
-      if (selectedDetail) renderQcEpisodeDetail(selectedDetail);
-      return;
-    }
-    const open = event.target.closest('[data-open-qc]');
-    if (open) return openAutoFilterDialog();
-    const select = event.target.closest('[data-qc-select-finding]');
-    if (select) {
-      const findingId = select.dataset.qcSelectFinding;
-      state.qcActiveFindingId = findingId;
-      const finding = state.qcDetailByEpisode.get(state.currentEpisode)?.findings?.find(
-        (item) => item.findingId === findingId,
-      );
-      const { start, end } = qcFindingBounds(finding);
-      if (start != null) {
-        playQcInterval(state.currentEpisode, start, end, findingId);
-        return;
-      }
-      renderQcInlineEvidence();
-      return;
-    }
-    const play = event.target.closest('[data-qc-inline-play]');
-    if (play) {
-      state.qcActiveFindingId = play.dataset.finding || null;
-      playQcInterval(state.currentEpisode, Number(play.dataset.start), Number(play.dataset.end));
-      return;
-    }
-    const review = event.target.closest('[data-qc-inline-review]');
-    if (review) {
-      await saveQcFindingReview(review.dataset.finding, review.dataset.qcInlineReview);
-    }
-  }
-
-  function playQcInterval(episodeIndex, start, end, findingId = state.qcActiveFindingId) {
-    if (!Number.isFinite(start)) return;
-    if (state.currentEpisode !== episodeIndex) {
-      selectEpisode(episodeIndex);
-      state.pendingAutoPlay = false;
-    }
-    state.qcActiveFindingId = findingId || null;
-    pauseAll();
-    const episode = currentEpisode();
-    const safeStart = Math.max(0, Math.min(Number(episode?.duration || 0), start));
-    const safeEnd = Math.max(safeStart + 0.03, Math.min(Number(episode?.duration || end), Number.isFinite(end) ? end : start + 1));
-    const token = ++state.qcPlaybackToken;
-    state.qcPlaybackEnd = safeEnd;
-    renderQcInlineEvidence();
-    seekAll(safeStart);
-    const tryPlay = (attempt = 0) => {
-      if (token !== state.qcPlaybackToken || state.currentEpisode !== episodeIndex) return;
-      if (state.episodeReady) {
-        playAll();
-        return;
-      }
-      if (attempt < 30) setTimeout(() => tryPlay(attempt + 1), 100);
-    };
-    setTimeout(() => tryPlay(), 80);
-  }
-
-  async function openAutoFilterDialog() {
-    if (!state.dataset) return showToast(t('needConvertDataset'), true);
-    $('#qcDatasetPath').textContent = state.dataset.path;
-    $('#autoFilterDialog').classList.remove('hidden');
-    try { await refreshQcJobs(); } catch (error) { showToast(error.message, true); }
-  }
-
-  function closeAutoFilterDialog() {
-    $('#autoFilterDialog').classList.add('hidden');
-  }
-
-  async function refreshQcJobs() {
-    if (!state.dataset) return;
-    const result = await api(`/api/qc/scans?dataset=${encodeURIComponent(state.dataset.path)}`);
-    state.qcJobs = result.jobs || [];
-    const history = $('#qcHistory');
-    const previous = history.value || state.autoFilterJobId || '';
-    history.innerHTML = state.qcJobs.length
-      ? state.qcJobs.map((job) => {
-        const stamp = job.createdAt ? new Date(job.createdAt).toLocaleString() : '';
-        const label = `${String(job.jobId || '').slice(0, 8)} · ${statusLabel(job.status)}${stamp ? ` · ${stamp}` : ''}`;
-        return `<option value="${escapeAttr(job.jobId)}">${escapeHtml(label)}</option>`;
-      }).join('')
-      : `<option value="">${escapeHtml(t('qcNoHistory'))}</option>`;
-    const chosen = state.qcJobs.find((job) => job.jobId === previous)
-      || state.qcJobs.find((job) => ['queued', 'running', 'paused'].includes(job.status))
-      || state.qcJobs[0];
-    if (chosen) {
-      history.value = chosen.jobId;
-      await selectQcJob(chosen.jobId);
-    } else {
-      state.autoFilterJobId = null;
-      renderQcJob(null);
-      $('#qcReport')?.classList.add('hidden');
-    }
-  }
-
-  async function startQcScan() {
-    if (!state.dataset) return showToast(t('needConvertDataset'), true);
-    const button = $('#startQcScan');
-    button.disabled = true;
-    try {
-      const config = {
-        profile: $('#qcProfile').value,
-        requirements: { state: $('#qcRequireState').checked },
-      };
-      const episodeWorkers = Number($('#qcEpisodeWorkers')?.value || 0);
-      const cameraWorkers = Number($('#qcCameraWorkers')?.value || 0);
-      if (episodeWorkers > 0 || cameraWorkers > 0) {
-        config.runtime = {};
-        if (episodeWorkers > 0) config.runtime.episodeWorkers = episodeWorkers;
-        if (cameraWorkers > 0) config.runtime.cameraWorkers = cameraWorkers;
-      }
-      const job = await api('/api/qc/scans', {
-        method: 'POST',
-        body: JSON.stringify({
-          dataset: state.dataset.path,
-          config,
-          useCache: $('#qcUseCache').checked,
-        }),
-      });
-      state.autoFilterJobId = job.jobId;
-      state.qcStartedJobId = job.jobId;
-      state.qcCurrentJob = job;
-      state.qcSummary = null;
-      state.qcLoadedScanId = null;
-      state.qcOverviewByEpisode = new Map();
-      state.qcDetailByEpisode = new Map();
-      state.qcActiveFindingId = null;
-      renderEpisodeList();
-      renderEpisodeHeader();
-      renderQcInlineEvidence();
-      state.qcJobs = [job, ...state.qcJobs.filter((item) => item.jobId !== job.jobId)];
-      renderQcJob(job);
-      showToast(t('qcScanStarted', { id: String(job.jobId).slice(0, 8) }));
-      await refreshQcJobs();
-    } catch (error) {
-      showToast(error.message, true);
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  async function selectQcJob(jobId) {
-    if (!jobId) return;
-    state.autoFilterJobId = jobId;
-    if ($('#qcHistory')) $('#qcHistory').value = jobId;
-    if (state.autoFilterPollTimer) clearTimeout(state.autoFilterPollTimer);
-    try {
-      const job = await api(`/api/qc/scans/${encodeURIComponent(jobId)}/status`);
-      renderQcJob(job);
-      if (job.status === 'completed') {
-        await loadQcReport(jobId);
-        if (state.qcStartedJobId === jobId) {
-          state.qcStartedJobId = null;
-          closeAutoFilterDialog();
-          applyWorkspaceMode('filter');
-          showToast(t('qcInlineCompleted'));
-        }
-      } else if (['queued', 'running', 'paused'].includes(job.status)) {
-        if (state.qcLoadedScanId !== jobId) {
-          state.qcSummary = null;
-          state.qcOverviewByEpisode = new Map();
-          state.qcDetailByEpisode = new Map();
-          renderEpisodeList();
-          renderEpisodeHeader();
-          renderQcInlineEvidence();
-        }
-        scheduleQcPoll(job.status === 'paused' ? 3000 : 1000);
-      } else {
-        $('#qcReport')?.classList.add('hidden');
-      }
-    } catch (error) {
-      showToast(error.message, true);
-    }
-  }
-
-  function scheduleQcPoll(delay = 1200) {
-    if (state.autoFilterPollTimer) clearTimeout(state.autoFilterPollTimer);
-    state.autoFilterPollTimer = setTimeout(async () => {
-      state.autoFilterPollTimer = null;
-      if (!state.autoFilterJobId) return;
-      await selectQcJob(state.autoFilterJobId);
-    }, delay);
-  }
-
-  function renderQcJob(job) {
-    const progress = $('#qcProgress');
-    const actions = $('#qcJobActions');
-    if (!job) {
-      state.qcCurrentJob = null;
-      progress?.classList.add('hidden');
-      actions?.classList.add('hidden');
-      renderQcInlineEvidence();
-      return;
-    }
-    state.qcCurrentJob = job;
-    const ratio = Math.max(0, Math.min(1, Number(job.progress) || 0));
-    const pct = Math.round(ratio * 100);
-    progress?.classList.remove('hidden');
-    if (progress) {
-      progress.querySelector('i').style.width = `${pct}%`;
-      progress.querySelector('span').textContent = `${statusLabel(job.status)} · ${job.current || 0}/${job.total || 0} · ${pct}%${job.message ? ` · ${job.message}` : ''}`;
-    }
-    const active = ['queued', 'running', 'paused'].includes(job.status);
-    actions?.classList.toggle('hidden', !active);
-    $('#pauseQcScan').classList.toggle('hidden', job.status === 'paused');
-    $('#resumeQcScan').classList.toggle('hidden', job.status !== 'paused');
-    if (job.status === 'failed') showToast(job.error || job.message || t('qcScanFailed'), true);
-    if (!state.qcSummary) renderQcInlineEvidence();
-  }
-
-  async function controlQcScan(action) {
-    if (!state.autoFilterJobId) return;
-    try {
-      const job = await api(`/api/qc/scans/${encodeURIComponent(state.autoFilterJobId)}/${action}`, {
-        method: 'POST', body: '{}',
-      });
-      renderQcJob(job);
-      if (action !== 'cancel') scheduleQcPoll(500);
-    } catch (error) {
-      showToast(error.message, true);
-    }
-  }
-
-  async function loadQcReport(scanId) {
-    state.autoFilterJobId = scanId;
-    state.qcShowRejected = false;
-    const summary = await api(`/api/qc/scans/${encodeURIComponent(scanId)}/summary`);
-    if (state.autoFilterJobId !== scanId) return;
-    state.qcSummary = summary;
-    state.qcLoadedScanId = scanId;
-    state.qcDetailByEpisode = new Map();
-    state.qcActiveFindingId = null;
-    $('#qcReport').classList.remove('hidden');
-    renderQcSummary();
-    await Promise.all([
-      queryQcEpisodes(0),
-      loadQcEpisodeOverview(scanId),
-    ]);
-    await loadQcInlineEvidence(state.currentEpisode, { force: true });
-  }
-
-  function renderQcSummary() {
-    const totals = state.qcSummary?.totals || {};
-    const cards = [
-      [t('qcEpisodes'), totals.episodes || 0, ''],
-      [t('qcInvalid'), totals.invalid || 0, 'invalid'],
-      [t('qcAverageQuality'), Number(totals.averageQuality || 0).toFixed(1), 'good'],
-      [t('qcAverageUsable'), `${Number(totals.averageUsable || 0).toFixed(1)}%`, 'good'],
-      [t('qcAverageCoverage'), `${Number(totals.averageCoverage || 0).toFixed(1)}%`, ''],
-    ];
-    $('#qcSummaryCards').innerHTML = cards.map(([label, value, css]) =>
-      `<div class="qc-summary-card ${css}"><strong>${escapeHtml(value)}</strong><span>${escapeHtml(label)}</span></div>`).join('');
-    const issues = state.qcSummary?.issues || [];
-    const issueHtml = issues.length
-      ? issues.map((item) => `<span class="qc-issue-chip ${escapeAttr(item.severity)}"><b>${escapeHtml(item.issueCode)}</b> ${item.count} · ${item.episodes} ep</span>`).join('')
-      : `<span class="muted">${escapeHtml(t('qcNoFindings'))}</span>`;
-    const detectorHtml = (state.qcSummary?.detectors || []).map((detector) => {
-      const coverage = detector.coverage == null ? '—' : `${Number(detector.coverage).toFixed(0)}%`;
-      const skipped = Number(detector.skippedCount) || 0;
-      const failed = Number(detector.failedCount) || 0;
-      const css = failed ? 'error' : skipped ? 'warning' : '';
-      const details = `${coverage}${skipped ? ` · ${t('qcSkippedCount', { n: skipped })}` : ''}${failed ? ` · ${t('qcFailedCount', { n: failed })}` : ''}`;
-      return `<span class="qc-issue-chip detector ${css}" data-tip="${escapeAttr(detector.skipReason || '')}"><b>${escapeHtml(detector.detectorId)}</b> ${escapeHtml(details)}</span>`;
-    }).join('');
-    $('#qcIssueSummary').innerHTML = `${issueHtml}${detectorHtml}`;
-    const checked = new Set($$('#qcIssueFilters input:checked').map((input) => input.value));
-    $('#qcIssueFilters').innerHTML = issues.map((item) => `<label>
-      <input type="checkbox" value="${escapeAttr(item.issueCode)}"${checked.has(item.issueCode) ? ' checked' : ''}>
-      <span>${escapeHtml(item.issueCode)} (${item.episodes})</span>
-    </label>`).join('');
-  }
-
-  function qcFilters({ paginate = true } = {}) {
-    const numberOrNull = (selector) => {
-      const raw = $(selector)?.value;
-      return raw === '' || raw == null ? null : Number(raw);
-    };
-    return {
-      search: $('#qcSearch')?.value.trim() || '',
-      integrityStatus: $('#qcIntegrityFilter')?.value || null,
-      decision: $('#qcDecisionFilter')?.value || null,
-      minimumQuality: numberOrNull('#qcMinQuality'),
-      minimumUsable: numberOrNull('#qcMinUsable'),
-      issueCodes: $$('#qcIssueFilters input:checked').map((input) => input.value),
-      ...(paginate ? { limit: 100, offset: state.qcOffset } : {}),
-    };
-  }
-
-  async function queryQcEpisodes(offset = 0) {
-    if (!state.autoFilterJobId) return;
-    state.qcOffset = Math.max(0, Number(offset) || 0);
-    try {
-      const page = await api(`/api/qc/scans/${encodeURIComponent(state.autoFilterJobId)}/episodes/query`, {
-        method: 'POST', body: JSON.stringify({ filters: qcFilters() }),
-      });
-      state.qcPage = page;
-      renderQcEpisodeTable();
-      renderQcPagination();
-      $('#qcSelectionCount').textContent = t('qcSelectionCount', { n: page.total || 0 });
-    } catch (error) {
-      showToast(error.message, true);
-    }
-  }
-
-  function effectiveQcDecision(episode) {
-    return episode.manualDecision || episode.autoDecision || 'review';
-  }
-
-  function renderQcEpisodeTable() {
-    const rows = state.qcPage?.episodes || [];
-    $('#qcEpisodeTable').innerHTML = rows.length ? rows.map((episode) => {
-      const decision = effectiveQcDecision(episode);
-      const issues = (episode.issues || []).map((item) => `<span class="severity-${escapeAttr(item.severity)}">${escapeHtml(item.issueCode)}${item.count > 1 ? ` ×${item.count}` : ''}</span>`).join('');
-      return `<button class="qc-episode-row ${escapeAttr(episode.integrityStatus)}${state.qcSelectedEpisode === episode.episodeIndex ? ' selected' : ''}" data-qc-episode="${episode.episodeIndex}">
-        <span><strong>Episode ${episode.episodeIndex}</strong><small>${escapeHtml(episode.taskText || t('noTask'))}</small></span>
-        <span class="qc-score"><b>${Number(episode.qualityScore).toFixed(1)}</b><small>${escapeHtml(t('qualityScore'))}</small></span>
-        <span class="qc-score"><b>${Number(episode.usableRatio).toFixed(1)}%</b><small>${escapeHtml(t('qcAverageUsable'))}</small></span>
-        <span class="qc-status ${escapeAttr(episode.integrityStatus)}">${escapeHtml(episode.integrityStatus === 'invalid' ? t('qcInvalid') : t('qcValid'))}</span>
-        <span class="qc-status ${escapeAttr(decision)}">${escapeHtml(stateLabel(decision))}</span>
-        <span class="qc-row-issues">${issues || escapeHtml(t('qcNoFindings'))}</span>
-      </button>`;
-    }).join('') : `<div class="empty">${escapeHtml(t('noMatchingEpisode'))}</div>`;
-  }
-
-  function renderQcPagination() {
-    const page = state.qcPage || { total: 0, limit: 100, offset: 0 };
-    const current = Math.floor(page.offset / page.limit) + 1;
-    const totalPages = Math.max(1, Math.ceil(page.total / page.limit));
-    $('#qcPagination').innerHTML = `<button data-qc-page="${Math.max(0, page.offset - page.limit)}"${page.offset <= 0 ? ' disabled' : ''}>${escapeHtml(t('qcPrevious'))}</button>
-      <span>${escapeHtml(t('qcPage', { current, total: totalPages }))}</span>
-      <button data-qc-page="${page.offset + page.limit}"${page.offset + page.limit >= page.total ? ' disabled' : ''}>${escapeHtml(t('qcNext'))}</button>`;
-  }
-
-  function onQcEpisodeTableClick(event) {
-    const row = event.target.closest('[data-qc-episode]');
-    if (row) loadQcEpisodeDetail(Number(row.dataset.qcEpisode));
-  }
-
-  function onQcPaginationClick(event) {
-    const button = event.target.closest('[data-qc-page]');
-    if (button && !button.disabled) queryQcEpisodes(Number(button.dataset.qcPage));
-  }
-
-  async function loadQcEpisodeDetail(episodeIndex) {
-    if (!state.autoFilterJobId || !Number.isInteger(episodeIndex)) return;
-    state.qcSelectedEpisode = episodeIndex;
-    renderQcEpisodeTable();
-    const panel = $('#qcEpisodeDetail');
-    panel.innerHTML = `<div class="empty">${escapeHtml(t('busyDefault'))}</div>`;
-    try {
-      const detail = await api(`/api/qc/scans/${encodeURIComponent(state.autoFilterJobId)}/episodes/${episodeIndex}`);
-      state.qcDetailByEpisode.set(episodeIndex, detail);
-      if (state.qcSelectedEpisode === episodeIndex) renderQcEpisodeDetail(detail);
-      if (state.currentEpisode === episodeIndex) renderQcInlineEvidence(detail);
-    } catch (error) {
-      panel.innerHTML = `<div class="empty error">${escapeHtml(error.message)}</div>`;
-    }
-  }
-
-  function renderQcEpisodeDetail(detail) {
-    const episode = detail.episode;
-    const decision = effectiveQcDecision(episode);
-    const allFindings = detail.findings || [];
-    const findings = visibleQcFindings(allFindings);
-    const detectorSkips = (detail.detectors || []).filter((item) => item.status === 'skipped' || item.status === 'failed');
-    const findingHtml = findings.length ? findings.map((finding) => {
-      const start = finding.adjustedStartS ?? finding.startS;
-      const end = finding.adjustedEndS ?? finding.endS;
-      const code = finding.adjustedIssueCode || finding.issueCode;
-      const severity = finding.adjustedSeverity || finding.severity;
-      const where = [finding.cameraKey, finding.signalKey].filter(Boolean).join(' · ');
-      const interval = start == null ? t('qcWholeEpisode') : `${Number(start).toFixed(2)}s – ${Number(end ?? start).toFixed(2)}s`;
-      const reviewStatus = finding.reviewStatus || 'unreviewed';
-      const reviewActions = reviewStatus === 'rejected'
-        ? `<button class="qc-review-choice" data-qc-review="unreviewed" data-finding="${escapeAttr(finding.findingId)}">${escapeHtml(t('qcRestoreRejected'))}</button>`
-        : `<button class="qc-review-choice confirmed${reviewStatus === 'confirmed' ? ' active' : ''}" data-qc-review="confirmed" data-finding="${escapeAttr(finding.findingId)}" aria-pressed="${reviewStatus === 'confirmed'}">${escapeHtml(t('qcConfirmIssue'))}</button>
-          <button class="qc-review-choice rejected" data-qc-review="rejected" data-finding="${escapeAttr(finding.findingId)}" aria-pressed="false">${escapeHtml(t('qcRejectIssue'))}</button>`;
-      return `<article class="qc-finding ${escapeAttr(severity)}">
-        <header class="qc-finding-head"><strong>${escapeHtml(code)}</strong><span>${escapeHtml(severity)} · ${Math.round(Number(finding.confidence || 0) * 100)}%</span></header>
-        <div class="qc-finding-meta">${escapeHtml(interval)}${where ? ` · ${escapeHtml(where)}` : ''}</div>
-        <p>${escapeHtml(finding.explanation || '')}</p>
-        <details><summary>${escapeHtml(t('qcMetrics'))}</summary><pre>${escapeHtml(JSON.stringify({ metrics: finding.metrics, threshold: finding.threshold }, null, 2))}</pre></details>
-        <footer class="qc-finding-actions">
-          ${start == null ? '' : `<button data-qc-seek="${Number(start)}" data-qc-seek-episode="${episode.episodeIndex}">${escapeHtml(t('qcViewEvidence'))}</button>`}
-          ${reviewActions}
-          <span class="qc-review-state review-${escapeAttr(reviewStatus)}">${escapeHtml(qcFindingReviewLabel(reviewStatus))}</span>
-        </footer>
-      </article>`;
-    }).join('') : `<div class="empty">${escapeHtml(t('qcNoFindings'))}</div>`;
-    const skipHtml = detectorSkips.length
-      ? `<details class="qc-skips"><summary>${escapeHtml(t('qcSkippedDetectors', { n: detectorSkips.length }))}</summary>${detectorSkips.map((item) => `<p><b>${escapeHtml(item.detectorId)}</b>: ${escapeHtml(item.skipReason || item.status)}</p>`).join('')}</details>`
-      : '';
-    $('#qcEpisodeDetail').innerHTML = `<div class="qc-detail-head">
-      <div><h3>Episode ${episode.episodeIndex}</h3><p>${escapeHtml(episode.taskText || t('noTask'))}</p></div>
-      <span class="qc-status ${escapeAttr(episode.integrityStatus)}">${escapeHtml(episode.integrityStatus === 'invalid' ? t('qcInvalid') : t('qcValid'))}</span>
-    </div>
-    <div class="qc-detail-metrics"><div><strong>${Number(episode.qualityScore).toFixed(1)}</strong><span>${escapeHtml(t('qualityScore'))}</span></div><div><strong>${Number(episode.usableRatio).toFixed(1)}%</strong><span>${escapeHtml(t('qcAverageUsable'))}</span></div><div><strong>${Number(episode.coverage).toFixed(1)}%</strong><span>${escapeHtml(t('qcAverageCoverage'))}</span></div></div>
-    <div class="qc-manual-decision"><span>${escapeHtml(t('qcManualDecision'))}: <b>${escapeHtml(stateLabel(decision))}</b></span>
-      <button data-qc-decision="pass">${escapeHtml(t('filterPass'))}</button><button data-qc-decision="review">${escapeHtml(t('filterReview'))}</button><button data-qc-decision="quarantine">${escapeHtml(t('filterQuarantine'))}</button>
-    </div>${skipHtml}<div class="qc-findings"><h4>${escapeHtml(t('qcFindings'))} (${findings.length}) ${qcRejectedToggle(allFindings)}</h4>${findingHtml}</div>`;
-  }
-
-  async function onQcDetailClick(event) {
-    const toggleRejected = event.target.closest('[data-qc-toggle-rejected]');
-    if (toggleRejected) {
-      state.qcShowRejected = !state.qcShowRejected;
-      if (!state.qcShowRejected) state.qcActiveFindingId = null;
-      const detail = state.qcDetailByEpisode.get(state.qcSelectedEpisode);
-      if (detail) renderQcEpisodeDetail(detail);
-      renderQcInlineEvidence();
-      return;
-    }
-    const seek = event.target.closest('[data-qc-seek]');
-    if (seek) {
-      const episodeIndex = Number(seek.dataset.qcSeekEpisode);
-      const seconds = Number(seek.dataset.qcSeek);
-      if (!state.episodeByIndex.has(episodeIndex)) return showToast(t('qcEpisodeUnavailable'), true);
-      closeAutoFilterDialog();
-      applyWorkspaceMode('filter');
-      const finding = state.qcDetailByEpisode.get(episodeIndex)?.findings?.find((item) => {
-        const start = item.adjustedStartS ?? item.startS;
-        return Math.abs(Number(start) - seconds) < 0.001;
-      });
-      const end = finding ? (finding.adjustedEndS ?? finding.endS ?? seconds + 1) : seconds + 1;
-      state.qcActiveFindingId = finding?.findingId || null;
-      playQcInterval(episodeIndex, seconds, Number(end));
-      return;
-    }
-    const review = event.target.closest('[data-qc-review]');
-    if (review) {
-      await saveQcFindingReview(review.dataset.finding, review.dataset.qcReview);
-      return;
-    }
-    const decision = event.target.closest('[data-qc-decision]');
-    if (decision) {
-      try {
-        await api(`/api/qc/scans/${encodeURIComponent(state.autoFilterJobId)}/episodes/${state.qcSelectedEpisode}/review`, {
-          method: 'POST', body: JSON.stringify({ decision: decision.dataset.qcDecision, note: '' }),
-        });
-        state.qcDetailByEpisode.delete(state.qcSelectedEpisode);
-        await loadQcEpisodeDetail(state.qcSelectedEpisode);
-        await queryQcEpisodes(state.qcOffset);
-      } catch (error) { showToast(error.message, true); }
-    }
-  }
-
-  async function exportQcSelection() {
-    if (!state.autoFilterJobId || !state.dataset) return;
-    try {
-      const selection = await api(`/api/qc/scans/${encodeURIComponent(state.autoFilterJobId)}/selection/preview`, {
-        method: 'POST', body: JSON.stringify({ filters: qcFilters({ paginate: false }) }),
-      });
-      if (selection.invalidEpisodes?.length) showToast(t('qcInvalidExcluded', { n: selection.invalidEpisodes.length }), true);
-      if (!selection.episodes?.length) return showToast(t('qcNoExportable'), true);
-      openExportDialog({
-        fixedEpisodes: selection.episodes,
-        invalidCount: selection.invalidEpisodes?.length || 0,
-        suffix: '_qc_filtered',
-        source: 'qc',
-      });
-    } catch (error) { showToast(error.message, true); }
-  }
-
-  function downloadQcReport(kind) {
-    if (!state.autoFilterJobId) return;
-    window.open(`/api/qc/scans/${encodeURIComponent(state.autoFilterJobId)}/export-report?kind=${encodeURIComponent(kind)}`, '_blank', 'noopener');
-  }
-
-  let exportCapabilities = new Map();
-
-  function exportDecisionCounts() {
-    const counts = { pass: 0, review: 0, quarantine: 0 };
-    (state.dataset?.episodes || []).forEach((episode) => {
-      counts[getState(episode.episodeIndex)] += 1;
-    });
-    return counts;
-  }
-
-  function exportEpisodes() {
-    const ctx = state.exportContext;
-    if (!ctx) return [];
-    if (Array.isArray(ctx.fixedEpisodes)) return [...ctx.fixedEpisodes];
-    const includeReview = Boolean($('#exportIncludeReview')?.checked);
-    return (state.dataset?.episodes || [])
-      .filter((episode) => {
-        const decision = getState(episode.episodeIndex);
-        return decision === 'pass' || (includeReview && decision === 'review');
-      })
-      .map((episode) => episode.episodeIndex)
-      .sort((a, b) => a - b);
-  }
-
-  function replaceExportSuffix(path, suffixes, nextSuffix) {
-    const lower = path.toLowerCase();
-    const matched = suffixes.find((suffix) => lower.endsWith(suffix));
-    if (matched) return `${path.slice(0, -matched.length)}${nextSuffix}`;
-    const slash = path.lastIndexOf('/');
-    const dot = path.lastIndexOf('.');
-    return dot > slash ? `${path.slice(0, dot)}${nextSuffix}` : `${path}${nextSuffix}`;
-  }
-
-  function resolvedExportPath(path, targetFormat) {
-    const value = String(path || '').trim();
-    if (!value) return '';
-    if (targetFormat === 'hdf5') return replaceExportSuffix(value, ['.hdf5', '.h5'], '.hdf5');
-    if (targetFormat === 'mcap') return replaceExportSuffix(value, ['.mcap'], '.mcap');
-    return value.replace(/\/$/, '');
-  }
-
-  function exportResultName(targetFormat) {
-    const dataset = state.dataset;
-    const suffix = state.exportContext?.suffix || '_filtered';
-    let name = String(dataset?.name || 'dataset').replace(/\/$/, '');
-    if (dataset?.format === 'hdf5') name = name.replace(/\.(hdf5|h5)$/i, '');
-    if (dataset?.format === 'mcap') name = name.replace(/\.mcap$/i, '');
-    return resolvedExportPath(`${name}${suffix}`, targetFormat);
-  }
-
-  function dirname(path) {
-    const clean = String(path || '').replace(/\/+$/, '');
-    const index = clean.lastIndexOf('/');
-    if (index <= 0) return '/';
-    return clean.slice(0, index);
-  }
-
-  function joinServerPath(directory, name) {
-    return `${String(directory || '/').replace(/\/+$/, '') || '/'}${directory === '/' ? '' : '/'}${name}`;
-  }
-
-  function suggestedExportPath(targetFormat) {
-    const ctx = state.exportContext;
-    if (ctx?.chosenDirectory) return joinServerPath(ctx.chosenDirectory, exportResultName(targetFormat));
-    const source = String(state.dataset?.path || '').replace(/\/+$/, '');
-    const suffix = ctx?.suffix || '_filtered';
-    let base = source;
-    if (state.dataset?.format === 'hdf5') base = base.replace(/\.(hdf5|h5)$/i, '');
-    if (state.dataset?.format === 'mcap') base = base.replace(/\.mcap$/i, '');
-    return resolvedExportPath(`${base}${suffix}`, targetFormat);
-  }
-
-  function formatCapabilityText(info) {
-    if (!info?.fidelity) return '';
-    const fidelityText = info.fidelity === 'full'
-      ? t('fidelityFull')
-      : info.fidelity === 'high' ? t('fidelityHigh') : t('fidelityPartial');
-    const notes = (info.notes || []).map((note) => {
-      const translated = t(`convertNote_${note}`);
-      return translated === `convertNote_${note}` ? note : translated;
-    }).join('；');
-    return notes ? `${fidelityText} · ${notes}` : fidelityText;
-  }
-
-  async function loadExportCapabilities(sourceFormat) {
-    exportCapabilities = new Map();
-    try {
-      const result = await api(`/api/convert/targets?sourceFormat=${encodeURIComponent(sourceFormat || '')}`);
-      (result.formats || []).forEach((item) => exportCapabilities.set(item.id, item));
-    } catch {}
-    if (!exportCapabilities.has(sourceFormat)) {
-      exportCapabilities.set(sourceFormat, {
-        id: sourceFormat,
-        label: state.dataset?.formatLabel || sourceFormat,
-        fidelity: 'full',
-        notes: ['sameFormatLossless'],
-      });
-    }
-    const target = $('#exportTarget');
-    if (!target) return;
-    target.innerHTML = [...exportCapabilities.values()]
-      .map((item) => `<option value="${escapeAttr(item.id)}">${escapeHtml(item.label || item.id)}</option>`)
-      .join('');
-    target.value = sourceFormat;
-    if (!target.value && target.options.length) target.selectedIndex = 0;
-    if (state.exportContext && !state.exportContext.outputTouched) {
-      $('#exportOutput').value = suggestedExportPath(target.value);
-    }
-    renderExportDialog();
-  }
-
-  function openExportDialog(options = {}) {
-    if (!state.dataset) return showToast(t('needConvertDataset'), true);
-    state.exportContext = {
-      fixedEpisodes: Array.isArray(options.fixedEpisodes)
-        ? [...new Set(options.fixedEpisodes.map(Number).filter(Number.isInteger))].sort((a, b) => a - b)
-        : null,
-      invalidCount: Number(options.invalidCount) || 0,
-      suffix: options.suffix || '_filtered',
-      source: options.source || 'review',
-      outputTouched: false,
-      chosenDirectory: null,
-      browserPath: null,
-      browserParent: null,
-    };
-    const fixed = Array.isArray(state.exportContext.fixedEpisodes);
-    $('#exportSource').textContent = state.dataset.path;
-    $('#exportSourceFormat').textContent = state.dataset.formatLabel || state.dataset.format || '—';
-    $('#exportIncludeReviewLabel').classList.toggle('hidden', fixed);
-    $('#exportFixedSelectionHint').classList.toggle('hidden', !fixed);
-    if (fixed) $('#exportFixedSelectionHint').textContent = t('exportFixedSelectionHint');
-    $('#exportIncludeReview').checked = false;
-    $('#exportMediaMode').value = 'hardlink';
-    $('#exportCopyLabels').checked = true;
-    $('#exportPathBrowser').classList.add('hidden');
-    $('#exportOutput').value = suggestedExportPath(state.dataset.format);
-    $('#startExport').disabled = false;
-    $('#exportDialog').classList.remove('hidden');
-    renderExportDialog();
-    loadExportCapabilities(state.dataset.format).catch(() => {});
-  }
-
-  function closeExportDialog() {
-    $('#exportDialog')?.classList.add('hidden');
-    state.exportContext = null;
-  }
-
-  function renderExportDialog() {
-    if (!state.exportContext || !state.dataset) return;
-    const counts = exportDecisionCounts();
-    const selected = exportEpisodes();
-    const fixed = Array.isArray(state.exportContext.fixedEpisodes);
-    const stats = fixed
-      ? [
-        [selected.length, t('exportStatSelected'), 'good'],
-        [state.dataset.totalEpisodes || state.dataset.episodes.length, t('exportStatTotal'), ''],
-        [Math.max(0, (state.dataset.totalEpisodes || 0) - selected.length), t('exportStatFilteredOut'), 'warn'],
-        [state.exportContext.invalidCount, t('exportStatInvalid'), 'bad'],
-      ]
-      : [
-        [selected.length, t('exportStatSelected'), 'good'],
-        [counts.pass, t('filterPass'), 'good'],
-        [counts.review, t('filterReview'), 'warn'],
-        [counts.quarantine, t('filterQuarantine'), 'bad'],
-      ];
-    $('#exportScopeStats').innerHTML = stats.map(([value, label, cls]) =>
-      `<div class="export-scope-stat ${cls}"><strong>${value}</strong><span>${escapeHtml(label)}</span></div>`
-    ).join('');
-
-    const targetFormat = $('#exportTarget')?.value || state.dataset.format;
-    const capability = exportCapabilities.get(targetFormat);
-    const fidelity = $('#exportFidelity');
-    fidelity.textContent = formatCapabilityText(capability) || t('exportCapabilityLoading');
-    fidelity.classList.toggle('partial', capability?.fidelity === 'partial');
-    const output = $('#exportOutput')?.value.trim() || '';
-    const resolved = resolvedExportPath(output, targetFormat);
-    const absoluteOutput = output.startsWith('/');
-    const mediaMode = $('#exportMediaMode')?.value || 'hardlink';
-    const copyLabels = Boolean($('#exportCopyLabels')?.checked);
-    $('#exportReviewCount').textContent = String(selected.length);
-    $('#exportReviewFormat').textContent = capability?.label || $('#exportTarget')?.selectedOptions?.[0]?.textContent || targetFormat;
-    $('#exportReviewMedia').textContent = t(mediaMode === 'copy' ? 'exportMediaCopyShort' : 'exportMediaHardlinkShort');
-    $('#exportReviewLabels').textContent = t(copyLabels ? 'yes' : 'no');
-    $('#exportResolvedOutput').textContent = resolved || t('exportPathMissing');
-    $('#exportReviewNotice').textContent = !absoluteOutput
-      ? t('exportAbsolutePathRequired')
-      : targetFormat === state.dataset.format ? t('exportSameFormatNotice') : t('exportConvertNotice');
-    $('#exportReviewNotice').classList.toggle('error', Boolean(output && !absoluteOutput));
-    $('#startExport').disabled = !selected.length || !output || !absoluteOutput;
-  }
-
-  function openExportPathBrowser() {
-    if (!state.exportContext) return;
-    const browser = $('#exportPathBrowser');
-    if (!browser.classList.contains('hidden')) {
-      browser.classList.add('hidden');
-      return;
-    }
-    browser.classList.remove('hidden');
-    const start = state.exportContext.browserPath || dirname($('#exportOutput').value) || state.browseRoot;
-    browseExportDirectory(start);
-  }
-
-  async function browseExportDirectory(path) {
-    if (!state.exportContext) return;
-    const list = $('#exportBrowserList');
-    list.innerHTML = `<div class="export-browser-empty">${escapeHtml(t('loading'))}</div>`;
-    try {
-      const result = await api(`/api/list?path=${encodeURIComponent(path)}`);
-      if (!state.exportContext) return;
-      state.exportContext.browserPath = result.path;
-      state.exportContext.browserParent = result.parent;
-      $('#exportBrowserPath').textContent = result.path;
-      $('#exportBrowserParent').disabled = !result.parent;
-      const directories = (result.entries || []).filter((entry) => entry.isDir !== false);
-      list.innerHTML = directories.length
-        ? directories.map((entry) => `<button type="button" class="export-browser-entry" data-export-directory="${escapeAttr(entry.path)}"><span>▰</span><span>${escapeHtml(entry.name)}</span></button>`).join('')
-        : `<div class="export-browser-empty">${escapeHtml(t('exportNoSubdirectories'))}</div>`;
-    } catch (error) {
-      list.innerHTML = `<div class="export-browser-empty error">${escapeHtml(error.message)}</div>`;
-    }
-  }
-
-  function useCurrentExportDirectory() {
-    const directory = state.exportContext?.browserPath;
-    if (!directory) return;
-    state.exportContext.chosenDirectory = directory;
-    state.exportContext.outputTouched = false;
-    $('#exportOutput').value = suggestedExportPath($('#exportTarget').value);
-    $('#exportPathBrowser').classList.add('hidden');
-    renderExportDialog();
-  }
-
-  async function startExport() {
-    if (!state.exportContext || !state.dataset) return;
-    const episodes = exportEpisodes();
-    const output = $('#exportOutput').value.trim();
-    if (!episodes.length) return showToast(t('needPassEpisode'), true);
-    if (!output) return showToast(t('needOutputPath'), true);
-    if (!output.startsWith('/')) return showToast(t('exportAbsolutePathRequired'), true);
-    const button = $('#startExport');
-    button.disabled = true;
-    try {
-      const job = await api('/api/create', {
-        method: 'POST',
-        body: JSON.stringify({
-          dataset: state.dataset.path,
-          output,
-          episodes,
-          mediaMode: $('#exportMediaMode').value,
-          targetFormat: $('#exportTarget').value || state.dataset.format,
-          copyLabels: $('#exportCopyLabels').checked,
-        }),
-      });
-      closeExportDialog();
-      showToast(t('exportStarted', { n: episodes.length, id: String(job.jobId || '').slice(0, 8) }));
-      await refreshConvertJobs();
-      trackConvertJob(job.jobId);
-    } catch (error) {
-      showToast(error.message, true);
-      button.disabled = false;
-    }
-  }
-
-  function openConvertDialog(pathOrEvent, formatHint) {
-    // Allow: openConvertDialog(), openConvertDialog(path), openConvertDialog(path, format)
-    let path = null;
-    let format = null;
-    if (typeof pathOrEvent === 'string') {
-      path = pathOrEvent;
-      format = formatHint || null;
-    } else if (state.dataset) {
-      path = state.dataset.path;
-      format = state.dataset.format || null;
-    } else if (state.currentFolder) {
-      path = $('#pathInput')?.value || state.currentFolder;
-    }
-    if (!path) return showToast(t('needConvertDataset'), true);
-
-    const dialog = $('#convertDialog');
-    const sourceEl = $('#convertSource');
-    const outputEl = $('#convertOutput');
-    const targetEl = $('#convertTarget');
-    if (!dialog || !sourceEl || !outputEl || !targetEl) {
-      return showToast(t('convertUiBroken'), true);
-    }
-
-    state.convertContext = { path, format: format || state.convertContext?.format || null };
-    const fmt = state.convertContext.format || 'lerobot_v3';
-    const suggested = (fmt === 'hdf5' || fmt === 'mcap')
-      ? `${path}.converted`
-      : `${path}_converted`;
-    sourceEl.textContent = path;
-    outputEl.value = suggested;
-    const preferred = fmt === 'lerobot_v3' ? 'lerobot_v21' : 'lerobot_v3';
-    targetEl.value = preferred;
-    // Prefer not converting to the same format when possible.
-    if (targetEl.value === fmt) {
-      const options = Array.from(targetEl.options).map((item) => item.value);
-      const alt = options.find((item) => item !== fmt);
-      if (alt) targetEl.value = alt;
-    }
-    $('#convertProgress')?.classList.add('hidden');
-    dialog.classList.remove('hidden');
-    loadConvertCapabilities(fmt).catch(() => {});
-  }
-
-  let convertCapabilities = new Map();
-
-  async function loadConvertCapabilities(sourceFormat) {
-    convertCapabilities = new Map();
-    if (!sourceFormat) return renderConvertFidelity();
-    try {
-      const result = await api(`/api/convert/targets?sourceFormat=${encodeURIComponent(sourceFormat)}`);
-      (result.formats || []).forEach((item) => convertCapabilities.set(item.id, item));
-    } catch {}
-    renderConvertFidelity();
-  }
-
-  function renderConvertFidelity() {
-    const hint = $('#convertFidelity');
-    if (!hint) return;
-    const info = convertCapabilities.get($('#convertTarget')?.value);
-    if (!info || !info.fidelity) {
-      hint.classList.add('hidden');
-      hint.textContent = '';
-      return;
-    }
-    const fidelityText = info.fidelity === 'full'
-      ? t('fidelityFull')
-      : info.fidelity === 'high' ? t('fidelityHigh') : t('fidelityPartial');
-    // Notes arrive as stable keys; fall back to the raw string for old servers.
-    const notes = (info.notes || []).map((note) => {
-      const translated = t(`convertNote_${note}`);
-      return translated === `convertNote_${note}` ? note : translated;
-    }).join('；');
-    hint.textContent = notes ? `${fidelityText} · ${notes}` : fidelityText;
-    hint.classList.remove('hidden');
-  }
-
-  function closeConvertDialog() {
-    $('#convertDialog').classList.add('hidden');
-  }
-
-  async function startConvert() {
-    const ctx = state.convertContext || (state.dataset ? { path: state.dataset.path, format: state.dataset.format } : null);
-    if (!ctx?.path) return showToast(t('needConvertDataset'), true);
-    const targetFormat = $('#convertTarget').value;
-    const output = $('#convertOutput').value.trim();
-    if (!output) return showToast(t('needOutputPath'), true);
-    let mapping = {};
-    const raw = $('#convertMapping').value.trim();
-    if (raw) {
-      try { mapping = JSON.parse(raw); }
-      catch { return showToast(t('invalidMapping'), true); }
-    }
-    const progress = $('#convertProgress');
-    progress.classList.remove('hidden');
-    progress.querySelector('i').style.width = '8%';
-    progress.querySelector('span').textContent = t('convertStarted');
-    $('#startConvert').disabled = true;
-    try {
-      const job = await api('/api/convert/start', {
-        method: 'POST',
-        body: JSON.stringify({
-          dataset: ctx.path,
-          output,
-          targetFormat,
-          mapping,
-        }),
-      });
-      showToast(t('convertBgStarted', { id: String(job.jobId || '').slice(0, 8) }));
-      progress.querySelector('i').style.width = `${Math.round((Number(job.progress) || 0.05) * 100)}%`;
-      progress.querySelector('span').textContent = job.message || t('convertBgStartedShort');
-      closeConvertDialog();
-      await refreshConvertJobs();
-      trackConvertJob(job.jobId);
-    } catch (error) {
-      showToast(error.message, true);
-    } finally {
-      $('#startConvert').disabled = false;
-    }
-  }
-
-  function suggestedMergeOutput(path) {
-    const source = String(path || '').replace(/\/+$/, '');
-    if (!source) return '';
-    const folder = dirname(source);
-    let name = source.split('/').pop() || 'dataset';
-    name = name.replace(/\.(hdf5|h5|mcap)$/i, '');
-    return joinServerPath(folder || '/', `${name}_merged`);
-  }
-
-  function openMergeDialog(initialPath) {
-    const first = typeof initialPath === 'string' ? initialPath : state.dataset?.path;
-    if (!first) return showToast(t('needMergeDataset'), true);
-    state.mergeContext = {
-      sources: [first],
-      preflight: null,
-      checking: false,
-      requestSequence: 0,
-      browserPath: dirname(first) || state.currentFolder || state.browseRoot || '/',
-      browserParent: null,
-      outputTouched: false,
-    };
-    $('#mergeSourceInput').value = '';
-    $('#mergeOutput').value = suggestedMergeOutput(first);
-    $('#mergeMediaMode').value = 'hardlink';
-    $('#mergeCopyLabels').checked = true;
-    $('#mergePathBrowser').classList.add('hidden');
-    $('#mergeProgress').classList.add('hidden');
-    $('#mergeDialog').classList.remove('hidden');
-    renderMergeDialog();
-  }
-
-  function closeMergeDialog() {
-    $('#mergeDialog')?.classList.add('hidden');
-    state.mergeContext = null;
-  }
-
-  function addMergeSourceFromInput() {
-    addMergeSource($('#mergeSourceInput')?.value || '');
-  }
-
-  function addMergeSource(rawPath) {
-    const ctx = state.mergeContext;
-    const path = String(rawPath || '').trim().replace(/\/+$/, '') || '/';
-    if (!ctx || !path) return;
-    if (!path.startsWith('/')) return showToast(t('mergeAbsoluteSource'), true);
-    if (ctx.sources.includes(path)) return showToast(t('mergeDuplicateSource'), true);
-    ctx.sources.push(path);
-    ctx.preflight = null;
-    if (!ctx.outputTouched && ctx.sources.length === 2) {
-      $('#mergeOutput').value = suggestedMergeOutput(ctx.sources[0]);
-    }
-    $('#mergeSourceInput').value = '';
-    renderMergeDialog();
-    runMergePreflight();
-  }
-
-  function onMergeSourceAction(event) {
-    const button = event.target.closest('[data-merge-action]');
-    const ctx = state.mergeContext;
-    if (!button || !ctx) return;
-    const index = Number(button.dataset.mergeIndex);
-    if (!Number.isInteger(index) || index < 0 || index >= ctx.sources.length) return;
-    const action = button.dataset.mergeAction;
-    ctx.requestSequence += 1;
-    if (action === 'remove') ctx.sources.splice(index, 1);
-    if (action === 'up' && index > 0) [ctx.sources[index - 1], ctx.sources[index]] = [ctx.sources[index], ctx.sources[index - 1]];
-    if (action === 'down' && index < ctx.sources.length - 1) [ctx.sources[index + 1], ctx.sources[index]] = [ctx.sources[index], ctx.sources[index + 1]];
-    if (!ctx.outputTouched && ctx.sources[0]) $('#mergeOutput').value = suggestedMergeOutput(ctx.sources[0]);
-    ctx.preflight = null;
-    renderMergeDialog();
-    if (ctx.sources.length >= 2) runMergePreflight();
-  }
-
-  function renderMergeDialog() {
-    const ctx = state.mergeContext;
-    if (!ctx) return;
-    const list = $('#mergeSourceList');
-    list.innerHTML = ctx.sources.map((path, index) => `
-      <div class="merge-source-row">
-        <span class="merge-source-order">${index + 1}</span>
-        <span class="merge-source-path" title="${escapeAttr(path)}">${escapeHtml(path)}</span>
-        <span class="merge-source-actions">
-          <button type="button" data-merge-action="up" data-merge-index="${index}" ${index === 0 ? 'disabled' : ''} aria-label="${escapeAttr(t('mergeMoveUp'))}">↑</button>
-          <button type="button" data-merge-action="down" data-merge-index="${index}" ${index === ctx.sources.length - 1 ? 'disabled' : ''} aria-label="${escapeAttr(t('mergeMoveDown'))}">↓</button>
-          <button type="button" data-merge-action="remove" data-merge-index="${index}" aria-label="${escapeAttr(t('delete'))}">×</button>
-        </span>
-      </div>`).join('');
-
-    const checked = ctx.preflight;
-    $('#mergeFormat').textContent = checked?.formatLabel || state.dataset?.formatLabel || '—';
-    const preflight = $('#mergePreflight');
-    preflight.classList.remove('ok', 'error');
-    if (ctx.checking) {
-      preflight.textContent = t('mergeChecking');
-    } else if (ctx.sources.length < 2) {
-      preflight.textContent = t('mergeNeedTwo');
-    } else if (checked?.compatible) {
-      preflight.textContent = t('mergeCompatible');
-      preflight.classList.add('ok');
-    } else if (checked) {
-      const conflicts = checked.conflicts || [];
-      preflight.innerHTML = `<strong>${escapeHtml(t('mergeIncompatible'))}</strong><ul>${conflicts.map((item) => `<li>${escapeHtml(item.message || String(item))}</li>`).join('')}</ul>`;
-      preflight.classList.add('error');
-    } else {
-      preflight.textContent = t('mergeChecking');
-    }
-
-    const stats = $('#mergeStats');
-    stats.innerHTML = checked ? [
-      [checked.sources?.length || ctx.sources.length, t('mergeStatSources')],
-      [checked.totalEpisodes || 0, t('mergeStatEpisodes')],
-      [Number(checked.totalFrames || 0).toLocaleString(), t('mergeStatFrames')],
-      [checked.totalLabels || 0, t('mergeStatLabels')],
-    ].map(([value, label]) => `<div class="export-scope-stat"><strong>${escapeHtml(value)}</strong><span>${escapeHtml(label)}</span></div>`).join('') : '';
-    const output = $('#mergeOutput')?.value.trim() || '';
-    $('#startMerge').disabled = !checked?.compatible || !output.startsWith('/') || ctx.checking;
-  }
-
-  async function runMergePreflight() {
-    const ctx = state.mergeContext;
-    if (!ctx || ctx.sources.length < 2) return renderMergeDialog();
-    const sequence = ++ctx.requestSequence;
-    ctx.checking = true;
-    renderMergeDialog();
-    try {
-      const result = await api('/api/merge/preflight', {
-        method: 'POST',
-        body: JSON.stringify({ sources: ctx.sources }),
-      });
-      if (!state.mergeContext || sequence !== state.mergeContext.requestSequence) return;
-      ctx.preflight = result;
-    } catch (error) {
-      if (!state.mergeContext || sequence !== state.mergeContext.requestSequence) return;
-      ctx.preflight = { compatible: false, conflicts: [{ message: error.message }], sources: [] };
-    } finally {
-      if (state.mergeContext && sequence === state.mergeContext.requestSequence) {
-        ctx.checking = false;
-        renderMergeDialog();
-      }
-    }
-  }
-
-  function openMergePathBrowser() {
-    const ctx = state.mergeContext;
-    if (!ctx) return;
-    $('#mergePathBrowser').classList.toggle('hidden');
-    if (!$('#mergePathBrowser').classList.contains('hidden')) {
-      browseMergeDirectory(ctx.browserPath || state.currentFolder || state.browseRoot || '/');
-    }
-  }
-
-  async function browseMergeDirectory(path) {
-    const ctx = state.mergeContext;
-    if (!ctx) return;
-    const list = $('#mergeBrowserList');
-    list.innerHTML = `<div class="export-browser-empty">${escapeHtml(t('loading'))}</div>`;
-    try {
-      const result = await api(`/api/list?path=${encodeURIComponent(path)}`);
-      if (!state.mergeContext) return;
-      ctx.browserPath = result.path;
-      ctx.browserParent = result.parent;
-      $('#mergeBrowserPath').textContent = result.path;
-      $('#mergeBrowserParent').disabled = !result.parent;
-      const rows = [];
-      if (result.isDataset) {
-        rows.push(`<button type="button" class="export-browser-entry" data-merge-add-path="${escapeAttr(result.path)}"><span>DS</span><span>${escapeHtml(t('mergeAddCurrentDataset'))}</span></button>`);
-      }
-      for (const entry of result.entries || []) {
-        if (entry.isDataset) {
-          rows.push(`<button type="button" class="export-browser-entry" data-merge-add-path="${escapeAttr(entry.path)}"><span>DS</span><span>${escapeHtml(entry.name)} · ${escapeHtml(entry.formatLabel || '')}</span></button>`);
-        } else if (entry.isDir !== false) {
-          rows.push(`<button type="button" class="export-browser-entry" data-merge-browse-path="${escapeAttr(entry.path)}"><span>▰</span><span>${escapeHtml(entry.name)}</span></button>`);
-        }
-      }
-      list.innerHTML = rows.join('') || `<div class="export-browser-empty">${escapeHtml(t('exportNoSubdirectories'))}</div>`;
-    } catch (error) {
-      list.innerHTML = `<div class="export-browser-empty error">${escapeHtml(error.message)}</div>`;
-    }
-  }
-
-  async function startMerge() {
-    const ctx = state.mergeContext;
-    const output = $('#mergeOutput')?.value.trim() || '';
-    if (!ctx || !ctx.preflight?.compatible) return showToast(t('mergeMustPass'), true);
-    if (!output.startsWith('/')) return showToast(t('exportAbsolutePathRequired'), true);
-    const progress = $('#mergeProgress');
-    progress.classList.remove('hidden');
-    progress.querySelector('i').style.width = '5%';
-    progress.querySelector('span').textContent = t('mergePreparing');
-    $('#startMerge').disabled = true;
-    try {
-      const job = await api('/api/merge/start', {
-        method: 'POST',
-        body: JSON.stringify({
-          sources: ctx.sources,
-          output,
-          mediaMode: $('#mergeMediaMode').value,
-          copyLabels: $('#mergeCopyLabels').checked,
-        }),
-      });
-      showToast(t('mergeStarted', { id: String(job.jobId || '').slice(0, 8) }));
-      closeMergeDialog();
-      await refreshConvertJobs();
-      trackConvertJob(job.jobId);
-    } catch (error) {
-      showToast(error.message, true);
-      progress.classList.add('hidden');
-      renderMergeDialog();
-    }
-  }
-
-  // Shared job poller: re-entrancy guard + exponential backoff on errors.
-  function createJobPoller({ refresh, isActive, interval = 1500, maxInterval = 10000 }) {
-    let timer = null;
-    let running = false;
-    let delay = interval;
-    const tracked = new Set();
-    async function tick() {
-      timer = null;
-      if (running) return schedule();
-      running = true;
-      try {
-        await refresh();
-        delay = interval;
-      } catch {
-        delay = Math.min(maxInterval, delay * 2);
-      } finally {
-        running = false;
-      }
-      if (isActive() || tracked.size) schedule();
-    }
-    function schedule() {
-      if (timer) return;
-      timer = setTimeout(tick, delay);
-    }
-    return {
-      tracked,
-      track(jobId) {
-        if (!jobId) return;
-        tracked.add(jobId);
-        schedule();
-      },
-      ensure: schedule,
-    };
-  }
-
-  const convertJobStatusSeen = new Map();
-  const convertPoller = createJobPoller({
-    refresh: () => refreshConvertJobs(),
-    isActive: () => (state.convertJobs || []).some((job) => job.status === 'queued' || job.status === 'running'),
-  });
-
-  function trackConvertJob(jobId) {
-    convertPoller.track(jobId);
-  }
-
-  async function refreshConvertJobs() {
-    const result = await api('/api/convert/jobs?limit=20');
-    const jobs = result.jobs || [];
-    state.convertJobs = jobs;
-    convertPoller.tracked.clear();
-    jobs.forEach((job) => {
-      const prev = convertJobStatusSeen.get(job.jobId);
-      convertJobStatusSeen.set(job.jobId, job.status);
-      if (job.status === 'queued' || job.status === 'running') convertPoller.tracked.add(job.jobId);
-      if (prev && prev !== job.status) {
-        if (job.status === 'completed') {
-          if (job.kind === 'merge') {
-            showToast(t('mergeDone', { output: job.result?.output || job.output || '' }));
-          } else {
-            const reportPath = job.result?.reportPath || '';
-            showToast(t('convertDone', {
-              output: job.result?.output || job.output || '',
-              report: reportPath ? t('convertReport', { path: reportPath }) : '',
-            }));
-          }
-        } else if (job.status === 'failed') {
-          showToast(job.message || t('convertFailed'), true);
-        }
-      }
-    });
-    renderConvertJobDock();
-    if (convertPoller.tracked.size) convertPoller.ensure();
-  }
-
-  function renderConvertJobDock() {
-    const dock = $('#convertJobDock');
-    const list = $('#convertJobList');
-    if (!dock || !list) return;
-    const jobs = state.convertJobs || [];
-    if (!jobs.length) {
-      dock.classList.add('hidden');
-      list.innerHTML = '';
-      return;
-    }
-    dock.classList.remove('hidden');
-    list.innerHTML = jobs.map((job) => {
-      const pct = Math.max(0, Math.min(100, Math.round((Number(job.progress) || 0) * 100)));
-      const status = job.status || 'unknown';
-      const shortId = String(job.jobId || '').slice(0, 8);
-      const src = job.kind === 'merge'
-        ? t('mergeJobSources', { n: job.sourceCount || job.sources?.length || 0 })
-        : String(job.dataset || '').split('/').pop() || job.dataset || '';
-      const detail = job.total
-        ? `${job.current || 0}/${job.total}`
-        : '';
-      const resultPath = job.result?.output || job.output || '';
-      const report = job.result?.reportPath ? ` · ${escapeHtml(t('convertReport', { path: job.result.reportPath }))}` : '';
-      const canDismiss = status === 'completed' || status === 'failed' || status === 'cancelled';
-      const dismissBtn = canDismiss
-        ? `<button type="button" class="convert-job-dismiss" data-dismiss-job="${escapeAttr(job.jobId)}">${escapeHtml(t('dismiss'))}</button>`
-        : `<button type="button" class="convert-job-dismiss" data-cancel-job="${escapeAttr(job.jobId)}">${escapeHtml(t('cancel'))}</button>`;
-      return `<div class="convert-job-item status-${escapeAttr(status)}">
-        <div class="convert-job-top">
-          <strong>${escapeHtml(shortId)}</strong>
-          <span class="convert-job-status">${escapeHtml(statusLabel(status))}</span>
-          ${dismissBtn}
-        </div>
-        <div class="convert-job-meta">${escapeHtml(src)} → ${escapeHtml(job.kind === 'merge' ? t('mergeJobOutput') : (job.targetFormat || ''))}${detail ? ` · ${escapeHtml(detail)}` : ''}</div>
-        <div class="convert-job-bar"><i style="width:${pct}%"></i></div>
-        <div class="convert-job-msg">${escapeHtml(job.message || '')}${status === 'completed' && resultPath ? `<br><span class="muted">${escapeHtml(resultPath)}${report}</span>` : ''}</div>
-      </div>`;
-    }).join('');
-  }
-
-  function statusLabel(status) {
-    if (status === 'queued') return t('convertStatusQueued');
-    if (status === 'running') return t('convertStatusRunning');
-    if (status === 'paused') return t('qcPaused');
-    if (status === 'completed') return t('convertStatusDone');
-    if (status === 'failed') return t('convertStatusFailed');
-    if (status === 'cancelled') return t('jobStatusCancelled');
-    return status;
   }
 
   function authedAssetUrl(url) {
@@ -6140,7 +4459,7 @@
   function renderLabelPanel() {
     if (!state.dataset || !Number.isInteger(state.currentEpisode)) return;
     if (!$('#labelPanel')) return;
-    const episodeLabels = (state.labels || []).filter((item) => Number(item.episode_index) === state.currentEpisode);
+    const episodeLabels = state.labels.byEpisode.get(state.currentEpisode) || [];
     const episodeLevel = episodeLabels.find((item) => item.target === 'episode') || {};
     const intervals = episodeLabels
       .filter((item) => item.target === 'interval')
@@ -6349,6 +4668,30 @@
     renderBreakpointUi();
   }
 
+  async function editLabels(action, body, message, afterSave) {
+    if (state.savingLabels) return;
+    const { dataset, currentEpisode, labelsPath } = state;
+    state.savingLabels = true;
+    try {
+      const result = await api(`/api/labels/${action}`, {
+        method: 'POST',
+        body: JSON.stringify({ dataset: dataset.path, path: labelsPath, ...body }),
+      });
+      if (state.dataset !== dataset) return;
+      updateLabels(result);
+      if (state.currentEpisode === currentEpisode) {
+        afterSave?.();
+        renderLabelPanel();
+      }
+      refreshLabelViews();
+      showToast(message);
+    } catch (error) {
+      showToast(error.message, true);
+    } finally {
+      state.savingLabels = false;
+    }
+  }
+
   async function saveEpisodeLabel() {
     if (!state.dataset || !Number.isInteger(state.currentEpisode)) return;
     const tags = $('#labelTags').value.split(',').map((item) => item.trim()).filter(Boolean);
@@ -6362,19 +4705,7 @@
       success: successRaw === '' ? null : successRaw === 'true',
       note: $('#labelNote').value.trim(),
     };
-    try {
-      const result = await api('/api/labels/upsert', {
-        method: 'POST',
-        body: JSON.stringify({ dataset: state.dataset.path, path: state.labelsPath || null, label }),
-      });
-      state.labels = result.labels || [];
-      state.labelsPath = result.path;
-      renderLabelPanel();
-      refreshLabelViews();
-      showToast(t('episodeLabelSaved'));
-    } catch (error) {
-      showToast(error.message, true);
-    }
+    await editLabels('upsert', { label }, t('episodeLabelSaved'));
   }
 
   async function saveTaggedIntervals() {
@@ -6388,43 +4719,14 @@
     }).filter((item) => item.tags.length);
     if (!tagged.length) return showToast(t('needTaggedIntervals'), true);
 
-    try {
-      let labels = state.labels || [];
-      let labelsPath = state.labelsPath || null;
-      for (const item of tagged) {
-        const result = await api('/api/labels/upsert', {
-          method: 'POST',
-          body: JSON.stringify({
-            dataset: state.dataset.path,
-            path: labelsPath,
-            label: {
-              target: 'interval',
-              episode_index: state.currentEpisode,
-              start_s: item.start,
-              end_s: item.end,
-              tags: item.tags,
-              note: item.note,
-            },
-          }),
-        });
-        labels = result.labels || labels;
-        labelsPath = result.path || labelsPath;
-      }
-      state.labels = labels;
-      state.labelsPath = labelsPath;
-      // Keep untagged drafts; clear only saved ones from draft meta / collapse breakpoints optionally.
-      tagged.forEach((item) => {
-        delete state.draftIntervalMeta[draftKey(item.start, item.end)];
-      });
-      // After save, clear breakpoints so next round starts clean.
+    const labels = tagged.map(item => ({
+      target: 'interval', episode_index: state.currentEpisode,
+      start_s: item.start, end_s: item.end, tags: item.tags, note: item.note,
+    }));
+    await editLabels('batch', { labels }, t('taggedIntervalsSaved', { n: labels.length }), () => {
       state.breakpoints = [];
       state.draftIntervalMeta = {};
-      renderLabelPanel();
-      refreshLabelViews();
-      showToast(t('taggedIntervalsSaved', { n: tagged.length }));
-    } catch (error) {
-      showToast(error.message, true);
-    }
+    });
   }
 
   async function deleteIntervalLabel(start, end) {
@@ -6437,19 +4739,7 @@
       end_s: end,
       tags: [],
     };
-    try {
-      const result = await api('/api/labels/delete', {
-        method: 'POST',
-        body: JSON.stringify({ dataset: state.dataset.path, path: state.labelsPath || null, label }),
-      });
-      state.labels = result.labels || [];
-      state.labelsPath = result.path;
-      renderLabelPanel();
-      refreshLabelViews();
-      showToast(t('intervalDeleted'));
-    } catch (error) {
-      showToast(error.message, true);
-    }
+    await editLabels('delete', { label }, t('intervalDeleted'));
   }
 
   function createDataset() {
@@ -6473,10 +4763,8 @@
     if (!videos.length) {
       // Trajectory-only / no camera: still allow transport & autoplay for timeline scrubbing.
       if (!state.episodeReady) {
-        setEpisodeReady(true, t('readyToPlay'));
-        if (state.pendingAutoPlay) {
-          state.pendingAutoPlay = false;
-        }
+        setEpisodeReady(true, t('statusNoVideo'));
+        state.pendingAutoPlay = false;
       }
       return;
     }
@@ -6520,24 +4808,29 @@
 
   async function playAll() {
     const videos = getVideos();
-    if (!videos.length) return;
+    if (document.hidden || state.playing || !currentEpisode() || state.primaryLayer !== 'data' || $('#review').classList.contains('hidden')) return;
     if (!state.episodeReady) {
       setStatus(t('notReadyPlay'), true);
       return;
     }
     const episode = currentEpisode();
     if (Number($('#timeline').value) >= episode.duration - 0.02) seekAll(0);
+    const playback = ++state.playbackId;
     state.playing = true;
+    state.playbackStart = performance.now() - Number($('#timeline').value) * 1000;
     $('#playPause').textContent = 'Ⅱ';
     videos.forEach((video) => { video.playbackRate = 1; });
     const results = await Promise.allSettled(videos.map((video) => video.play()));
+    if (state.playbackId !== playback) return;
     if (results.some((result) => result.status === 'rejected')) {
-      setStatus(t('partialPlayFail'), true);
+      pauseAll();
+      return setStatus(t('partialPlayFail'), true);
     }
     syncLoop();
   }
 
   function pauseAll() {
+    state.playbackId++;
     state.playing = false;
     if (state.animationFrame) cancelAnimationFrame(state.animationFrame);
     getVideos().forEach((video) => {
@@ -6565,7 +4858,8 @@
     seekAll(Number($('#timeline').value));
     if (state.resumeAfterSeek) {
       state.resumeAfterSeek = false;
-      playAll();
+      if (getVideos().length) state.pendingAutoPlay = true;
+      else { updateEpisodeReadiness(); playAll(); }
     }
   }
 
@@ -6599,6 +4893,7 @@
     if (!episode) return;
     setEpisodeReady(false, fast ? '' : t('seekingSync'));
     const safeRelative = Math.max(0, Math.min(Number(relativeSeconds) || 0, episode.duration));
+    if (state.playing) state.playbackStart = performance.now() - safeRelative * 1000;
     const sequence = ++state.seekSequence;
     getVideos().forEach((video) => seekVideo(video, safeRelative, sequence, fast));
     $('#timeline').value = String(safeRelative);
@@ -6611,7 +4906,7 @@
     const apply = () => {
       if (sequence !== state.seekSequence) return;
       const start = Number(video.dataset.start || 0);
-      const declaredEnd = Number(video.dataset.end || start);
+      const declaredEnd = Number(video.dataset.end || video.duration || start);
       const mediaEnd = Number.isFinite(video.duration) ? video.duration : declaredEnd;
       const target = Math.max(0, Math.min(start + relativeSeconds, declaredEnd, mediaEnd));
       if (Math.abs(video.currentTime - target) > 0.002) {
@@ -6632,8 +4927,10 @@
     const videos = getVideos();
     const master = videos.find((video) => video.readyState >= 2) || videos[0];
     const episode = currentEpisode();
-    if (!master || !episode) return;
-    const relative = Math.max(0, master.currentTime - Number(master.dataset.start || 0));
+    if (!episode) return pauseAll();
+    const relative = master
+      ? Math.max(0, master.currentTime - Number(master.dataset.start || 0))
+      : (performance.now() - state.playbackStart) / 1000;
     if (Number.isFinite(state.qcPlaybackEnd) && relative >= state.qcPlaybackEnd - 0.015) {
       const stopAt = state.qcPlaybackEnd;
       state.qcPlaybackEnd = null;
@@ -6642,7 +4939,7 @@
       pauseAll();
       return;
     }
-    if (relative >= episode.duration) { seekAll(episode.duration); pauseAll(); return; }
+    if (master?.ended || relative >= episode.duration) { seekAll(episode.duration); pauseAll(); return; }
     videos.forEach((video) => {
       if (video === master) return;
       const target = Number(video.dataset.start || 0) + relative;
@@ -6664,19 +4961,25 @@
   }
 
   function moveEpisode(delta) {
-    const pool = state.filtered.length ? state.filtered : state.dataset.episodes;
-    const position = pool.findIndex((episode) => episode.episodeIndex === state.currentEpisode);
-    const next = pool[Math.max(0, Math.min(pool.length - 1, position + delta))];
-    if (next) selectEpisode(next.episodeIndex);
+    const next = state.review.adjacent(state.currentEpisode, delta);
+    if (next != null) selectEpisode(next);
   }
 
   function onKeyDown(event) {
-    if ($('#review').classList.contains('hidden')) return;
-    if (!$('#exportDialog')?.classList.contains('hidden')) {
-      if (event.key === 'Escape') closeExportDialog();
+    if (event.defaultPrevented || event.isComposing || state.primaryLayer !== 'data') return;
+    const dialog = $('.modal:not(.hidden)');
+    if (dialog) {
+      if (event.key === 'Escape') {
+        const close = { exportDialog: closeExportDialog, autoFilterDialog: closeAutoFilterDialog,
+          convertDialog: closeConvertDialog, mergeDialog: closeMergeDialog };
+        close[dialog.id]?.();
+      }
       return;
     }
-    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName)) return;
+    if ($('#review').classList.contains('hidden') || !$('#busy').classList.contains('hidden')) return;
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(event.target.tagName) || event.target.isContentEditable) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === ' ' && event.target.closest('button')) return;
     const key = event.key.toLowerCase();
     const mode = state.workspaceMode;
     if (mode === 'filter' && key === 'k') setDecision('pass');
@@ -6765,8 +5068,10 @@
   function getState(index) { return normalizeDecision(state.states[index] || 'review'); }
   function getQuarantineReason(index) { return normalizeQuarantineReason(state.quarantineReasons[index]); }
   function saveLocalStates() {
-    localStorage.setItem(`embody-review:${state.dataset.path}`, JSON.stringify(state.states));
-    localStorage.setItem(`embody-quarantine-reasons:${state.dataset.path}`, JSON.stringify(state.quarantineReasons));
+    try {
+      localStorage.setItem(`embody-review:${state.dataset.path}`, JSON.stringify(state.states));
+      localStorage.setItem(`embody-quarantine-reasons:${state.dataset.path}`, JSON.stringify(state.quarantineReasons));
+    } catch { showToast(t('saveCacheFailed'), true); }
   }
   function loadLocalStates(path) { try { return JSON.parse(localStorage.getItem(`embody-review:${path}`) || '{}'); } catch { return {}; } }
   function loadLocalQuarantineReasons(path) { try { return JSON.parse(localStorage.getItem(`embody-quarantine-reasons:${path}`) || '{}'); } catch { return {}; } }

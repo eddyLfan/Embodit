@@ -45,6 +45,7 @@ def test_refresh_liveness_marks_dead_pid_failed(tmp_path: Path) -> None:
     assert patched["status"] == "failed"
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc argv validation")
 def test_worker_pid_guard_matches_a_complete_argv_item(monkeypatch) -> None:
     monkeypatch.setattr(jobs_common.os, "kill", lambda _pid, _signal: None)
     monkeypatch.setattr(
@@ -340,3 +341,27 @@ def test_parallel_label_saves_use_distinct_temporary_files(tmp_path: Path) -> No
     assert len(rows) == 1
     assert rows[0]["note"].startswith("row-")
     assert not list(tmp_path.glob(".labels.jsonl.tmp-*"))
+
+
+def test_batch_label_upsert_is_atomic_and_matches_sequential_order(tmp_path, monkeypatch):
+    path = tmp_path / "labels.jsonl"
+    base = {"target": "interval", "start_s": 1, "end_s": 2, "episode_index": 4}
+    labels_store.upsert_label(path, {"episode_index": 7})
+    before = path.read_bytes()
+    writes = []
+    write = labels_store._save_labels_unlocked
+
+    def count_writes(path, rows):
+        writes.append(len(rows))
+        return write(path, rows)
+
+    monkeypatch.setattr(labels_store, "_save_labels_unlocked", count_writes)
+    with pytest.raises(ValueError):
+        labels_store.upsert_labels(path, [base, {**base, "end_s": None}])
+    assert path.read_bytes() == before and writes == []
+    rows = labels_store.upsert_labels(path, [
+        base, {**base, "start_s": 0}, {**base, "start_s": 1.0001, "tags": ["last"]},
+    ])
+    assert writes == [3] and rows == labels_store.load_labels(path)
+    assert [row["start_s"] for row in rows] == [None, 0, 1.0001]
+    assert rows[-1]["tags"] == ["last"]

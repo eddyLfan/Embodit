@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
+from itertools import islice
 from pathlib import Path
-from threading import local
+from threading import Event, local
 from typing import Any, Callable
 
 from datasets.registry import open_dataset
@@ -17,9 +20,11 @@ from qc.fingerprint import dataset_fingerprint, dataset_id
 from qc.schema import DetectorOutcome, Finding
 from qc.scoring import score_episode
 from qc.store import (
+    complete_scan,
     initialize_report,
     now_iso,
-    scan_info,
+    report_connection,
+    reuse_scan_results,
     update_scan,
     upsert_detector_run,
     write_episode,
@@ -29,25 +34,24 @@ ProgressCallback = Callable[[dict[str, Any]], None]
 ControlCallback = Callable[[], bool]
 
 
-def _cached_report(
-    report_dir: Path,
-    fingerprint: str,
-    configuration_hash: str,
-) -> Path | None:
-    if not report_dir.is_dir():
-        return None
-    candidates = sorted(report_dir.glob("*.qc.sqlite3"), key=lambda path: path.stat().st_mtime, reverse=True)
-    for candidate in candidates:
-        try:
-            info = scan_info(candidate)
-        except Exception:  # noqa: BLE001
+def _reuse_cached_report(report_path: Path) -> str | None:
+    """Prefer the latest compatible report. Corrupt or expired reports are cache misses."""
+    candidates = []
+    for path in report_path.parent.glob("*.qc.sqlite3"):
+        if path == report_path:
             continue
-        if (
-            info.get("status") == "completed"
-            and info.get("dataset_fingerprint") == fingerprint
-            and info.get("config_hash") == configuration_hash
-        ):
-            return candidate
+        try:
+            candidates.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue
+    versions = {detector.detector_id: detector.version for detector in BUILTIN_DETECTORS}
+    for _, candidate in sorted(candidates, reverse=True):
+        try:
+            source_id = reuse_scan_results(report_path, candidate, versions)
+        except (OSError, sqlite3.Error):
+            continue
+        if source_id is not None:
+            return source_id
     return None
 
 
@@ -146,17 +150,8 @@ def run_scan(
     adapter = open_dataset(dataset)
     view = adapter.inspect()
     fingerprint = dataset_fingerprint(dataset, view)
-    if use_cache:
-        cached = _cached_report(report_path.parent, fingerprint, configuration_hash)
-        if cached is not None and cached.resolve() != report_path.resolve():
-            info = scan_info(cached)
-            return {
-                "scanId": info.get("scan_id") or info.get("scanId"),
-                "reportPath": str(cached),
-                "cached": True,
-                "totalEpisodes": int(info.get("total_episodes") or info.get("totalEpisodes") or 0),
-            }
-
+    _cooperative_wait(cancelled, paused)
+    can_reuse = use_cache and not report_path.exists()
     initialize_report(
         report_path,
         {
@@ -174,6 +169,16 @@ def run_scan(
             "message": "正在扫描 episode",
         },
     )
+    if can_reuse:
+        source_scan_id = _reuse_cached_report(report_path)
+        if source_scan_id is not None:
+            return {
+                "scanId": scan_id,
+                "sourceScanId": source_scan_id,
+                "reportPath": str(report_path),
+                "cached": True,
+                "totalEpisodes": len(view.episodes),
+            }
     enabled_detectors = []
     for detector in BUILTIN_DETECTORS:
         detector_config = merged["detectors"].get(detector.config_key, {})
@@ -193,10 +198,6 @@ def run_scan(
         if enabled:
             enabled_detectors.append(detector)
 
-    detector_counts = {
-        detector.detector_id: {"processed": 0, "failed": 0, "skipped": 0}
-        for detector in enabled_detectors
-    }
     runtime = merged.get("runtime", {})
     requested_episode_workers = int(runtime.get("episodeWorkers", 1))
     requested_camera_workers = int(runtime.get("cameraWorkers", 1))
@@ -220,9 +221,14 @@ def run_scan(
             worker_state.adapter = open_dataset(dataset)
         return worker_state.adapter
 
+    stopped = Event()
+
+    def analysis_cancelled() -> bool:
+        return stopped.is_set() or bool(cancelled and cancelled())
+
     def analyze(episode: Any) -> dict[str, Any]:
         return _analyze_episode(
-            adapter_for_thread(), view, episode, merged, enabled_detectors, cancelled, paused
+            adapter_for_thread(), view, episode, merged, enabled_detectors, analysis_cancelled, paused
         )
 
     def analyzed_results():
@@ -230,93 +236,81 @@ def run_scan(
             for episode in view.episodes:
                 yield analyze(episode)
             return
+        # A Future retains its result. Keep only two waves of work queued so
+        # large scans release completed episode payloads as SQLite consumes them.
+        episodes = iter(view.episodes)
         with ThreadPoolExecutor(max_workers=episode_workers, thread_name_prefix="qc-episode") as executor:
-            futures = [executor.submit(analyze, episode) for episode in view.episodes]
-            for future in as_completed(futures):
-                yield future.result()
+            pending = {executor.submit(analyze, ep) for ep in islice(episodes, 2 * episode_workers)}
+            try:
+                while pending:
+                    ready, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    while ready:
+                        yield ready.pop().result()
+                        episode = next(episodes, None)
+                        if episode is not None:
+                            pending.add(executor.submit(analyze, episode))
+            finally:
+                # Unblock paused analyzers if the writer or another thread failed.
+                stopped.set()
+                for future in pending:
+                    future.cancel()
 
     total_episodes = len(view.episodes)
     started_monotonic = time.monotonic()
-    if progress:
-        progress(
-            {
-                "current": 0,
-                "total": total_episodes,
-                "progress": 0.0,
-                "message": f"并行扫描：{episode_workers} episode × {camera_workers} camera workers",
-                "reportPath": str(report_path),
-                "episodeWorkers": episode_workers,
-                "cameraWorkers": camera_workers,
-            }
-        )
     try:
-        for ordinal, result in enumerate(analyzed_results(), start=1):
-            episode = result["episode"]
-            finding_rows = result["findings"]
-            detector_rows = result["detectors"]
-            score = result["score"]
-            task_text = result["taskText"]
-            for detector_row in detector_rows:
-                counts = detector_counts[detector_row["detectorId"]]
-                counts["processed"] += 1
-                if detector_row["status"] == "failed":
-                    counts["failed"] += 1
-                if detector_row["status"] == "skipped":
-                    counts["skipped"] += 1
-            write_episode(
-                report_path,
+        if progress:
+            progress(
                 {
-                    "episodeIndex": episode.episode_index,
-                    "taskText": task_text,
-                    "duration": episode.duration,
-                    "frameCount": episode.length,
-                    **score,
-                },
-                finding_rows,
-                detector_rows,
+                    "current": 0,
+                    "total": total_episodes,
+                    "progress": 0.0,
+                    "message": f"并行扫描：{episode_workers} episode × {camera_workers} camera workers",
+                    "reportPath": str(report_path),
+                    "episodeWorkers": episode_workers,
+                    "cameraWorkers": camera_workers,
+                }
             )
-            update_scan(
-                report_path,
-                processedEpisodes=ordinal,
-                phase="episodes",
-                message=f"Episode {episode.episode_index} 扫描完成",
-            )
-            for detector in enabled_detectors:
-                counts = detector_counts[detector.detector_id]
-                status = "failed" if counts["failed"] == ordinal else "running"
-                upsert_detector_run(
-                    report_path,
+        delay = max(0.0, float(runtime.get("sleepBetweenEpisodes", 0.0)))
+        with report_connection(report_path) as db, closing(analyzed_results()) as results:
+            for ordinal, result in enumerate(results, start=1):
+                _cooperative_wait(cancelled, paused)
+                episode = result["episode"]
+                write_episode(
+                    db,
                     {
-                        "detectorId": detector.detector_id,
-                        "version": detector.version,
-                        "enabled": True,
-                        "applicable": True,
-                        "status": status,
-                        "processedCount": counts["processed"],
-                        "failedCount": counts["failed"],
-                        "coverageWeight": detector.coverage_weight,
-                        "config": merged["detectors"].get(detector.config_key, {}),
+                        "episodeIndex": episode.episode_index,
+                        "taskText": result["taskText"],
+                        "duration": episode.duration,
+                        "frameCount": episode.length,
+                        **result["score"],
                     },
+                    result["findings"],
+                    result["detectors"],
+                    processed_episodes=ordinal,
                 )
-            if progress:
-                elapsed = time.monotonic() - started_monotonic
-                eta = elapsed / max(ordinal, 1) * max(0, total_episodes - ordinal)
-                progress(
-                    {
-                        "current": ordinal,
-                        "total": total_episodes,
-                        "progress": ordinal / max(total_episodes, 1),
-                        "message": f"Episode {episode.episode_index} 扫描完成 · ETA {int(eta)}s",
-                        "reportPath": str(report_path),
-                        "elapsedSeconds": round(elapsed, 3),
-                        "etaSeconds": round(eta, 3),
-                        "episodeWorkers": episode_workers,
-                        "cameraWorkers": camera_workers,
-                    }
-                )
-            delay = max(0.0, float(merged.get("runtime", {}).get("sleepBetweenEpisodes", 0.0)))
-            if delay:
-                time.sleep(delay)
+                if progress:
+                    elapsed = time.monotonic() - started_monotonic
+                    eta = elapsed / ordinal * (total_episodes - ordinal)
+                    progress(
+                        {
+                            "current": ordinal,
+                            "total": total_episodes,
+                            "progress": ordinal / total_episodes,
+                            "message": f"Episode {episode.episode_index} 扫描完成 · ETA {int(eta)}s",
+                            "reportPath": str(report_path),
+                            "elapsedSeconds": round(elapsed, 3),
+                            "etaSeconds": round(eta, 3),
+                            "episodeWorkers": episode_workers,
+                            "cameraWorkers": camera_workers,
+                        }
+                    )
+                if delay:
+                    deadline = time.monotonic() + delay
+                    while (remaining := deadline - time.monotonic()) > 0:
+                        _cooperative_wait(cancelled, paused)
+                        time.sleep(min(0.25, remaining))
+            _cooperative_wait(cancelled, paused)
+            complete_scan(db)
     except ScanCancelled:
         update_scan(
             report_path,
@@ -335,30 +329,6 @@ def run_scan(
         )
         raise
 
-    for detector in enabled_detectors:
-        counts = detector_counts[detector.detector_id]
-        upsert_detector_run(
-            report_path,
-            {
-                "detectorId": detector.detector_id,
-                "version": detector.version,
-                "enabled": True,
-                "applicable": True,
-                "status": "completed" if counts["failed"] < len(view.episodes) else "failed",
-                "processedCount": counts["processed"],
-                "failedCount": counts["failed"],
-                "coverageWeight": detector.coverage_weight,
-                "config": merged["detectors"].get(detector.config_key, {}),
-            },
-        )
-    update_scan(
-        report_path,
-        status="completed",
-        phase="completed",
-        completedAt=now_iso(),
-        processedEpisodes=len(view.episodes),
-        message="自动质检完成",
-    )
     return {
         "scanId": scan_id,
         "reportPath": str(report_path),

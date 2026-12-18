@@ -49,15 +49,15 @@ def test_migrate_legacy_layout_and_rewrite_job_paths(tmp_path: Path) -> None:
     assert rewritten["logPath"] == str(layout.convert_jobs / "abc.log")
 
 
-def test_migrate_removes_old_compatibility_links(tmp_path: Path) -> None:
+def test_migrate_removes_old_compatibility_links(tmp_path: Path, make_symlink) -> None:
     project = tmp_path / "project"
     layout = CacheLayout.under(project / ".embodit_cache")
     _write(layout.convert_jobs / "existing.json", "{}")
     _write(layout.qc_jobs / "existing.json", "{}")
     old_jobs = project / ".convert_jobs"
     old_qc_jobs = layout.root / "qc_jobs"
-    old_jobs.symlink_to(layout.convert_jobs, target_is_directory=True)
-    old_qc_jobs.symlink_to(layout.qc_jobs, target_is_directory=True)
+    make_symlink(old_jobs, layout.convert_jobs)
+    make_symlink(old_qc_jobs, layout.qc_jobs)
 
     result = migrate_legacy(layout, project_root=project, temp_root=tmp_path / "tmp")
 

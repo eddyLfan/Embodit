@@ -22,9 +22,9 @@ def connect(path: Path, *, writable: bool = True) -> sqlite3.Connection:
     path = path.expanduser().resolve()
     if writable:
         path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(path, timeout=30.0)
+        connection = sqlite3.connect(path, timeout=30.0, uri=True)
     else:
-        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10.0)
+        connection = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=10.0)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys=ON")
     connection.execute("PRAGMA busy_timeout=30000")
@@ -177,7 +177,30 @@ def initialize_report(path: Path, scan: dict[str, Any]) -> Path:
             CREATE INDEX IF NOT EXISTS idx_episodes_integrity ON episodes(integrity_status);
             """
         )
+        db.execute("BEGIN IMMEDIATE")
+        # A paused worker that died is relaunched against its original path.
+        # Rewriting findings cascades to their reviews, so never rebuild over
+        # reviewed evidence or another scan's report.
+        if db.execute(
+            """SELECT 1 WHERE
+                EXISTS (
+                    SELECT 1 FROM scan WHERE scan_id<>? OR schema_version<>?
+                    OR dataset_id<>? OR dataset_fingerprint<>? OR config_hash<>? OR total_episodes<>?
+                )
+                OR EXISTS (SELECT 1 FROM audit_log)
+                OR EXISTS (SELECT 1 FROM finding_reviews)
+                OR EXISTS (SELECT 1 FROM episodes WHERE manual_decision IS NOT NULL OR note<>'')""",
+            (
+                scan["scanId"], SCHEMA_VERSION, scan["datasetId"], scan["datasetFingerprint"],
+                scan["configHash"], int(scan.get("totalEpisodes") or 0),
+            ),
+        ).fetchone():
+            raise ValueError("原报告已有人工复核或扫描条件已变化。已保留原报告，请新建质检任务")
         db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        # A matching, unreviewed relaunch starts from zero. Do not mix
+        # incomplete rows from a prior attempt with the current progress.
+        db.execute("DELETE FROM episodes")
+        db.execute("DELETE FROM detector_runs")
         db.execute("DELETE FROM scan")
         db.execute(
             """
@@ -197,6 +220,86 @@ def initialize_report(path: Path, scan: dict[str, Any]) -> Path:
             ),
         )
     return path
+
+
+def reuse_scan_results(path: Path, source: Path, versions: dict[str, str]) -> str | None:
+    """Copy compatible detector evidence only. Each scan owns its reviews and audit log."""
+    with report_connection(path) as db:
+        db.execute("ATTACH DATABASE ? AS previous", (f"{source.resolve().as_uri()}?mode=ro",))
+        db.execute("BEGIN")
+        match = db.execute(
+            """
+            SELECT p.scan_id, p.total_episodes FROM previous.scan p JOIN main.scan s
+                ON p.schema_version=s.schema_version AND p.dataset_id=s.dataset_id
+                AND p.dataset_fingerprint=s.dataset_fingerprint AND p.config_hash=s.config_hash
+                AND p.total_episodes=s.total_episodes
+            WHERE p.status='completed' AND p.processed_episodes=p.total_episodes
+            """
+        ).fetchone()
+        if match is None:
+            return None
+        # I/O failures become findings even when the detector itself completed.
+        # Retry them instead of pinning a transient read error in the cache.
+        if db.execute(
+            """SELECT 1 FROM previous.findings WHERE issue_code IN (
+                'integrity/signal_read_error', 'integrity/video_decode_error',
+                'integrity/video_source_unavailable') LIMIT 1"""
+        ).fetchone():
+            return None
+        runs = db.execute(
+            """SELECT detector_id, detector_version, enabled, status, processed_count, failed_count
+               FROM previous.detector_runs"""
+        ).fetchall()
+        if {r["detector_id"]: r["detector_version"] for r in runs} != versions:
+            return None
+        total = match["total_episodes"]
+        if any(
+            r["failed_count"]
+            or r["status"] != ("completed" if r["enabled"] else "disabled")
+            or r["processed_count"] != (total if r["enabled"] else 0)
+            for r in runs
+        ):
+            return None
+        # Copying through SQL also includes WAL data and avoids materializing a
+        # potentially large report in Python. Leave manual_decision and note blank.
+        columns = (
+            "episode_index, task_text, duration_s, frame_count, integrity_status, auto_decision, "
+            "usable_ratio, quality_score, coverage, finding_count, error_count, warning_count, scan_status"
+        )
+        copied = db.execute(
+            f"INSERT INTO main.episodes ({columns}) SELECT {columns} FROM previous.episodes"
+        )
+        if copied.rowcount != total:
+            raise sqlite3.IntegrityError("Incomplete cached QC report")
+        expected = {
+            "detector_runs": len(runs),
+            "episode_detectors": sum(r["processed_count"] for r in runs),
+            "findings": db.execute("SELECT COALESCE(SUM(finding_count), 0) FROM main.episodes").fetchone()[0],
+        }
+        for table, count in expected.items():
+            copied = db.execute(f"INSERT INTO main.{table} SELECT * FROM previous.{table}")
+            if copied.rowcount != count:
+                raise sqlite3.IntegrityError(f"Incomplete cached QC {table}")
+        _finish_scan(db, "自动质检完成（复用缓存）")
+        return match["scan_id"]
+
+
+def _finish_scan(db: sqlite3.Connection, message: str) -> None:
+    db.execute(
+        """UPDATE scan SET status='completed', phase='completed', completed_at=?,
+           processed_episodes=total_episodes, message=?""",
+        (now_iso(), message),
+    )
+
+
+def complete_scan(db: sqlite3.Connection) -> None:
+    """Make final detector counts and scan completion visible in one transaction."""
+    with db:
+        db.execute(
+            """UPDATE detector_runs SET status=CASE WHEN failed_count < processed_count
+               THEN 'completed' ELSE 'failed' END WHERE enabled=1"""
+        )
+        _finish_scan(db, "自动质检完成")
 
 
 def update_scan(path: Path, **fields: Any) -> None:
@@ -243,14 +346,17 @@ def upsert_detector_run(path: Path, row: dict[str, Any]) -> None:
 
 
 def write_episode(
-    path: Path,
+    path: Path | sqlite3.Connection,
     episode: dict[str, Any],
     findings: list[dict[str, Any]],
     detector_statuses: list[dict[str, Any]],
+    *,
+    processed_episodes: int | None = None,
 ) -> None:
+    """Commit one episode and its scan counters together, reusing the scanner connection."""
     errors = sum(item.get("severity") in {"error", "fatal"} for item in findings)
     warnings = sum(item.get("severity") == "warning" for item in findings)
-    with report_connection(path) as db:
+    with (path if isinstance(path, sqlite3.Connection) else report_connection(path)) as db:
         db.execute(
             """
             INSERT INTO episodes (
@@ -313,6 +419,24 @@ def write_episode(
                     int(bool(item.get("hard_invalid"))), now_iso(),
                 ),
             )
+        if processed_episodes is not None:
+            db.execute(
+                "UPDATE scan SET processed_episodes=?, phase='episodes', message=?",
+                (processed_episodes, f"Episode {episode['episodeIndex']} 扫描完成"),
+            )
+            db.executemany(
+                """UPDATE detector_runs SET processed_count=:processed, failed_count=failed_count+:failed,
+                   status=CASE WHEN failed_count+:failed=:processed THEN 'failed' ELSE 'running' END
+                   WHERE detector_id=:detector_id""",
+                [
+                    {
+                        "processed": processed_episodes,
+                        "failed": int(row["status"] == "failed"),
+                        "detector_id": row["detectorId"],
+                    }
+                    for row in detector_statuses
+                ],
+            )
 
 
 def _decode_finding(row: sqlite3.Row) -> dict[str, Any]:
@@ -363,6 +487,8 @@ def scan_info(path: Path) -> dict[str, Any]:
 
 def summary(path: Path) -> dict[str, Any]:
     with report_connection(path, writable=False) as db:
+        # Read one snapshot even when more episodes finish mid-query.
+        db.execute("BEGIN")
         scan_row = db.execute("SELECT * FROM scan").fetchone()
         totals = db.execute(
             """
@@ -392,24 +518,26 @@ def summary(path: Path) -> dict[str, Any]:
             )
         ]
         detectors = []
-        for row in db.execute("SELECT * FROM detector_runs ORDER BY detector_id"):
-            raw = dict(row)
-            detector_config = json.loads(raw.pop("config_json") or "{}")
-            item = _camelize(raw)
-            stats = db.execute(
-                """
-                SELECT COUNT(*) AS total,
+        for row in db.execute(
+            """
+            SELECT r.*, s.total, s.completed, s.skipped, s.failed
+            FROM detector_runs r LEFT JOIN (
+                SELECT detector_id, COUNT(*) AS total,
                        SUM(status='completed') AS completed,
                        SUM(status='skipped') AS skipped,
                        SUM(status='failed') AS failed
-                FROM episode_detectors WHERE detector_id=?
-                """,
-                (item["detectorId"],),
-            ).fetchone()
-            total = int(stats["total"] or 0)
-            completed = int(stats["completed"] or 0)
-            skipped = int(stats["skipped"] or 0)
-            failed = int(stats["failed"] or 0)
+                FROM episode_detectors GROUP BY detector_id
+            ) s USING (detector_id)
+            ORDER BY r.detector_id
+            """
+        ):
+            raw = dict(row)
+            detector_config = json.loads(raw.pop("config_json") or "{}")
+            total = int(raw.pop("total") or 0)
+            completed = int(raw.pop("completed") or 0)
+            skipped = int(raw.pop("skipped") or 0)
+            failed = int(raw.pop("failed") or 0)
+            item = _camelize(raw)
             item.update(
                 {
                     "config": detector_config,
@@ -449,6 +577,18 @@ def _episode_query_parts(
 
     where: list[str] = []
     values: list[Any] = []
+    if "episodeIndices" in filters:
+        indices = filters["episodeIndices"]
+        if not isinstance(indices, list) or len(indices) > 500 or any(
+            type(index) is not int or not 0 <= index < 2**63 for index in indices
+        ):
+            raise ValueError("episodeIndices must contain at most 500 nonnegative integer indices")
+        if indices:
+            marks = ",".join("?" for _ in indices)
+            where.append(f"e.episode_index IN ({marks})")
+            values.extend(indices)
+        else:
+            where.append("0")
     if filters.get("integrityStatus") in {"valid", "invalid", "unknown"}:
         where.append("e.integrity_status=?")
         values.append(filters["integrityStatus"])
@@ -501,6 +641,7 @@ def query_episodes(path: Path, filters: dict[str, Any] | None = None) -> dict[st
     limit = min(500, max(1, int(filters.get("limit") or 100)))
     offset = max(0, int(filters.get("offset") or 0))
     with report_connection(path, writable=False) as db:
+        db.execute("BEGIN")
         total = int(db.execute(f"SELECT COUNT(*) FROM episodes e{clause}", values).fetchone()[0])
         rows = [
             _camelize(dict(row))

@@ -13,6 +13,7 @@ import app as app_module
 from app import (
     LabelUpsertRequest,
     InspectRequest,
+    LabelsBatchRequest,
     LabelsLoadRequest,
     LabelsSaveRequest,
     ProgressLoadRequest,
@@ -229,6 +230,12 @@ def test_progress_load_rejects_corrupt_or_invalid_documents(
             lambda dataset, path: LabelUpsertRequest(dataset=dataset, path=path, label={}),
         ),
         (
+            "/api/labels/batch",
+            lambda dataset, path: LabelsBatchRequest(
+                dataset=dataset, path=path, labels=[{"episode_index": 0}]
+            ),
+        ),
+        (
             "/api/labels/delete",
             lambda dataset, path: LabelUpsertRequest(dataset=dataset, path=path, label={}),
         ),
@@ -261,6 +268,53 @@ def test_label_load_accepts_the_dataset_default_sidecar(tmp_path: Path) -> None:
     loaded = endpoint(LabelsLoadRequest(dataset=str(dataset), path=str(expected)))
 
     assert loaded["path"] == str(expected.resolve())
+
+
+@pytest.mark.parametrize("single_file", [False, True])
+def test_label_batch_stamps_one_edit_at_the_default_sidecar(tmp_path: Path, monkeypatch, single_file):
+    if single_file:
+        dataset = tmp_path / "demo.h5"
+        dataset.touch()
+        expected = tmp_path / "demo.h5.labels.jsonl"
+    else:
+        dataset = tmp_path / "dataset"
+        dataset.mkdir()
+        expected = dataset / "labels.jsonl"
+    timestamp = "2026-01-02T03:04:05+00:00"
+    monkeypatch.setenv("USER", "reviewer")
+    monkeypatch.setattr(app_module, "now_iso", lambda: timestamp)
+    batch = _endpoint(build_app("token", tmp_path, tmp_path), "/api/labels/batch")
+    result = batch(LabelsBatchRequest(
+        dataset=str(dataset), labels=[{"episode_index": 2}, {"episode_index": 5}],
+    ))
+
+    assert result["path"] == str(expected.resolve())
+    rows = [json.loads(line) for line in expected.read_text(encoding="utf-8").splitlines()]
+    assert rows == result["labels"]
+    assert [row["episode_index"] for row in rows] == [2, 5]
+    assert all(row["updated_by"] == "reviewer" and row["updated_at"] == timestamp for row in rows)
+
+
+@pytest.mark.parametrize(("redirect", "status"), [("labels.jsonl", 403), (".labels.jsonl.lock", 400)])
+def test_label_batch_rejects_sidecar_and_lock_symlinks_outside_sandbox(
+    tmp_path: Path, monkeypatch, redirect, status, make_symlink,
+):
+    root = tmp_path / "sandbox"
+    dataset = root / "dataset"
+    dataset.mkdir(parents=True)
+    outside = tmp_path / "unrelated.jsonl"
+    outside.write_bytes(b"preserve this file\n")
+    make_symlink(dataset / redirect, outside)
+    monkeypatch.setattr(app_module.settings, "SANDBOX_PATHS", True)
+    batch = _endpoint(build_app("token", root, root), "/api/labels/batch")
+
+    with pytest.raises(HTTPException) as caught:
+        batch(LabelsBatchRequest(dataset=str(dataset), labels=[{"episode_index": 0}]))
+
+    assert caught.value.status_code == status
+    assert outside.read_bytes() == b"preserve this file\n"
+    assert (dataset / redirect).is_symlink()
+    assert list(dataset.iterdir()) == [dataset / redirect]
 
 
 def test_label_routes_reject_a_missing_dataset_path(tmp_path: Path) -> None:

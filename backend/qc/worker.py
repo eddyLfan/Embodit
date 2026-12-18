@@ -9,12 +9,14 @@ import signal
 import sys
 import time
 import traceback
+from contextlib import suppress
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from jobs_common import JobControl, start_worker  # noqa: E402
 from qc.detectors.base import ScanCancelled  # noqa: E402
 from qc.jobs import read_job, update_job_if_status  # noqa: E402
 from qc.pipeline import run_scan  # noqa: E402
@@ -30,51 +32,39 @@ def main() -> int:
     job = read_job(jobs_dir, job_id)
     if job is None:
         return 2
-    cancel_flag = {"on": False}
+    job = start_worker(jobs_dir, job_id, message="自动质检中…", allow_paused=True)
+    if job is None:
+        return 0
+
+    control = JobControl(jobs_dir, job_id)
+    interrupted = False
 
     def on_signal(_signum, _frame) -> None:
-        cancel_flag["on"] = True
-
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
-    if job.get("status") == "cancelled":
-        return 0
-    claimed = update_job_if_status(
-        jobs_dir,
-        job_id,
-        {"queued", "running"},
-        status="running",
-        message="自动质检中…",
-        progress=0.01,
-        pid=os.getpid(),
-        launching=False,
-    )
-    if claimed.get("status") == "paused":
-        claimed = update_job_if_status(
-            jobs_dir,
-            job_id,
-            {"queued", "running", "paused"},
-            pid=os.getpid(),
-            launching=False,
-        )
-    if claimed.get("status") not in {"running", "paused"}:
-        return 0
+        nonlocal interrupted
+        interrupted = True
 
     def cancelled() -> bool:
-        live = read_job(jobs_dir, job_id) or {}
-        return cancel_flag["on"] or live.get("status") == "cancelled"
+        return interrupted or control.status() not in {"running", "paused"}
 
     def paused() -> bool:
-        live = read_job(jobs_dir, job_id) or {}
-        return live.get("status") == "paused"
+        return control.status() == "paused"
 
-    def progress(payload: dict) -> None:
+    def wait_until_running() -> None:
+        while paused():
+            if cancelled():
+                raise ScanCancelled("扫描已取消")
+            time.sleep(0.25)
         if cancelled():
             raise ScanCancelled("扫描已取消")
-        update_job_if_status(
+
+    def progress(payload: dict) -> None:
+        wait_until_running()
+        if not control.progress_due(payload):
+            return
+        updated = update_job_if_status(
             jobs_dir,
             job_id,
-            {"queued", "running"},
+            {"running"},
             status="running",
             message=str(payload.get("message") or "自动质检中…"),
             progress=float(payload.get("progress") or 0.0),
@@ -87,17 +77,14 @@ def main() -> int:
             reportPath=payload.get("reportPath") or job.get("reportPath"),
             pid=os.getpid(),
         )
+        if updated.get("status") == "cancelled":
+            raise ScanCancelled("扫描已取消")
 
-    # Honor a pause/cancel that raced with process startup before opening and
-    # fingerprinting a potentially very large dataset.
-    while paused():
-        if cancelled():
-            return 0
-        time.sleep(0.25)
-    if cancelled():
-        return 0
-
+    previous_term = signal.signal(signal.SIGTERM, on_signal)
+    previous_int = signal.signal(signal.SIGINT, on_signal)
     try:
+        # A pause/cancel may race with startup before a costly dataset open.
+        wait_until_running()
         result = run_scan(
             Path(job["dataset"]),
             Path(job["reportPath"]),
@@ -112,12 +99,7 @@ def main() -> int:
         # land after the check but before the conditional completion write; in
         # that case keep this worker alive, wait for resume/cancel, and retry.
         while True:
-            while paused():
-                if cancelled():
-                    return 0
-                time.sleep(0.25)
-            if cancelled():
-                return 0
+            wait_until_running()
             completed = update_job_if_status(
                 jobs_dir,
                 job_id,
@@ -135,14 +117,11 @@ def main() -> int:
                 continue
             return 0
     except ScanCancelled:
-        update_job_if_status(
-            jobs_dir,
-            job_id,
-            {"queued", "running", "paused"},
-            status="cancelled",
-            message="扫描已取消",
-            pid=None,
-        )
+        with suppress(FileNotFoundError):
+            update_job_if_status(
+                jobs_dir, job_id, {"running", "paused"},
+                status="cancelled", message="扫描已取消", pid=None,
+            )
         return 0
     except Exception as error:  # noqa: BLE001
         traceback.print_exc()
@@ -155,6 +134,9 @@ def main() -> int:
             pid=os.getpid(),
         )
         return 1
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
 
 
 if __name__ == "__main__":

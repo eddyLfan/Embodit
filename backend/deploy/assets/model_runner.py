@@ -76,6 +76,22 @@ def decode_observation(value: Any) -> Any:
     return decoded
 
 
+class ConnectivityProbe:
+    """An explicit synthetic-only endpoint that cannot produce robot commands."""
+
+    def load(self, checkpoint: str, **kwargs: Any) -> None:
+        if checkpoint != "synthetic":
+            raise ValueError("连接测试仅接受 synthetic 配置")
+
+    def predict(self, observations: dict[str, Any]) -> dict[str, Any]:
+        values = observations.get("probe")
+        if set(observations) != {"probe"} or not isinstance(values, list) or len(values) != 16:
+            raise ValueError("连接测试仅接受 16 维合成数据")
+        if not all(type(x) in (int, float) and math.isfinite(x) for x in values):
+            raise ValueError("连接测试需要有限数值")
+        return {"action": {"values": []}, "probe": [x * 0.25 + 1 for x in values]}
+
+
 class ModelProvider:
     def __init__(self, config: dict[str, Any]):
         self.config = config
@@ -170,6 +186,7 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "ready": self.server.provider.ready,
+                    "instanceId": self.server.provider.config.get("instance_id"),
                     "error": self.server.provider.error,
                     "specification": self.server.provider.specification,
                 },
@@ -188,6 +205,9 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
             request = json.loads(self.rfile.read(length))
             if not isinstance(request, dict) or not isinstance(request.get("observations"), dict):
                 raise ValueError("请求必须包含 observations 对象")
+            instance = self.server.provider.config.get("instance_id")
+            if "instanceId" in request and request["instanceId"] != instance:
+                raise ValueError("请求的模型实例与当前实例不一致")
             sequence = request.get("sequence")
             if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
                 raise ValueError("请求 sequence 必须是非负整数")
@@ -209,6 +229,8 @@ class ModelRequestHandler(BaseHTTPRequestHandler):
                     "serverInferenceMs": server_inference_ms,
                 },
             }
+            if instance:
+                result["instanceId"] = instance
             self.send_json(HTTPStatus.OK, result)
         except (TypeError, ValueError) as error:
             self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
@@ -225,8 +247,10 @@ def main() -> int:
     args = parser.parse_args()
 
     config = json.loads(Path(args.config).read_text(encoding="utf-8"))
-    if config.get("module_search_path"):
-        sys.path.insert(0, config["module_search_path"])
+    # Keep imports from the service workdir available, with explicit source first.
+    for path in (config.get("workdir"), config.get("module_search_path")):
+        if path:
+            sys.path.insert(0, path)
     provider = ModelProvider(config)
     # Reserve the endpoint before allocating checkpoint tensors.  If a stale
     # Embodit model still owns the configured port, fail immediately instead of

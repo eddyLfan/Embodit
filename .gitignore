@@ -14,6 +14,7 @@
 __pycache__/
 *.pyc
 .venv/
+/.venv-windows/
 
 # Developer tool and editor artifacts
 .mypy_cache/
@@ -44,6 +45,7 @@ labels.jsonl
 *.webm
 /data/
 /outputs/
+/work/
 
 # Local custom VLA (not part of the tracked third_party models)
 /third_party/models/geomem-vla/

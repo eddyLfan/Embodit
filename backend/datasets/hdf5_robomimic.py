@@ -2,13 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import shutil
-import subprocess
-import tempfile
-import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,30 +12,11 @@ import numpy as np
 from . import media
 from .base import DatasetAdapter, DatasetWriter
 from .detect import collect_hdf5_files
+from .path_safety import staged_dataset_file
 from .view import FORMAT_HDF5, CameraRef, DatasetView, EpisodeView
 
-_video_locks: dict[str, threading.Lock] = {}
-_video_locks_guard = threading.Lock()
-
-
-def _new_staging_file(output: Path) -> Path:
-    """Create a unique same-directory staging file for atomic publication."""
-    descriptor, name = tempfile.mkstemp(
-        prefix=f".{output.name}.building-",
-        suffix=output.suffix,
-        dir=output.parent,
-    )
-    os.close(descriptor)
-    return Path(name)
-
-
-def _publish_staging_file(staging: Path, output: Path) -> None:
-    """Atomically publish ``staging`` without replacing a concurrent target."""
-    try:
-        os.link(staging, output)
-    except FileExistsError as error:
-        raise FileExistsError(f"目标已存在：{output}") from error
-    staging.unlink()
+# Bound each read per active camera. A fixed 64-frame 1080p RGB block is 380 MiB.
+_FRAME_BATCH_BYTES = 16 * 1024 * 1024
 
 
 def _open_h5(path: Path):
@@ -50,15 +25,6 @@ def _open_h5(path: Path):
     except ImportError as error:
         raise ImportError("读取 HDF5 需要安装 h5py：uv/pip install h5py") from error
     return h5py.File(path, "r")
-
-
-def _ffmpeg_exe() -> str:
-    try:
-        import imageio_ffmpeg
-
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception as error:  # noqa: BLE001
-        raise ImportError("HDF5 视频预览需要 imageio-ffmpeg：uv/pip install imageio-ffmpeg") from error
 
 
 def _demo_keys(handle) -> list[str]:
@@ -461,11 +427,10 @@ class Hdf5Adapter(DatasetAdapter):
             group = _group_for(handle, demo_key) if demo_key else (handle["data"] if "data" in handle else handle)
             if "actions" in group and (keys is None or "action" in keys or "actions" in keys):
                 result["action"] = np.asarray(group["actions"][()], dtype=np.float64)
-            if "states" in group and (keys is None or "observation.state" in keys or "states" in keys):
+            if (keys is None or "observation.state" in keys) and "obs/states" in group:
+                result["observation.state"] = np.asarray(group["obs/states"][()], dtype=np.float64)
+            elif "states" in group and (keys is None or "observation.state" in keys or "states" in keys):
                 result["observation.state"] = np.asarray(group["states"][()], dtype=np.float64)
-            if "obs" in group and "states" in group["obs"]:
-                if keys is None or "observation.state" in keys:
-                    result["observation.state"] = np.asarray(group["obs"]["states"][()], dtype=np.float64)
             # Common eef position keys for XY trajectory
             if "obs" in group:
                 for name in ("robot0_eef_pos", "robot1_eef_pos", "ee_pos", "eef_pos"):
@@ -509,6 +474,7 @@ class Hdf5Adapter(DatasetAdapter):
     def get_frames(self, episode_index: int, camera_key: str, chunk: int = 64):
         """Yield uint8 RGB frames for an in-HDF5 camera without loading the full clip."""
         file_path, demo_key, _ep = self._episode_ref(episode_index)
+        batch = max(1, int(chunk))
         with _open_h5(file_path) as handle:
             group = _group_for(handle, demo_key) if demo_key else (handle["data"] if "data" in handle else handle)
             if "images_dict" in group and camera_key in group["images_dict"]:
@@ -529,10 +495,13 @@ class Hdf5Adapter(DatasetAdapter):
                     raise ValueError(
                         f"Astribot 相机 {camera_key} 压缩字节数与 rgb_size 不一致"
                     )
-                batch = max(1, int(chunk))
-                for start in range(0, len(sizes), batch):
+                start = 0
+                while start < len(sizes):
                     stop = min(start + batch, len(sizes))
                     byte_start = int(offsets[start])
+                    limit = byte_start + _FRAME_BATCH_BYTES
+                    if offsets[stop] > limit:
+                        stop = max(start + 1, int(offsets.searchsorted(limit, side="right")) - 1)
                     byte_stop = int(offsets[stop])
                     block = np.asarray(rgb[byte_start:byte_stop], dtype=np.uint8)
                     for index in range(start, stop):
@@ -541,123 +510,34 @@ class Hdf5Adapter(DatasetAdapter):
                         yield _decode_compressed_frame(
                             block[left:right], camera_key=camera_key
                         )
+                    start = stop
                 return
             if "obs" not in group or camera_key not in group["obs"]:
                 raise ValueError(f"相机不存在：{camera_key}")
             dset = group["obs"][camera_key]
             total = int(dset.shape[0])
-            for start in range(0, total, max(1, chunk)):
-                block = np.asarray(dset[start : start + chunk])
+            frame_bytes = int(np.prod(dset.shape[1:])) * dset.dtype.itemsize
+            batch = min(batch, max(1, _FRAME_BATCH_BYTES // max(1, frame_bytes)))
+            for start in range(0, total, batch):
+                block = np.asarray(dset[start : start + batch])
                 for frame in block:
                     yield media.normalize_frame_uint8(frame)
 
     def materialize_camera_video(self, episode_index: int, camera_key: str) -> Path:
         """Encode in-HDF5 image frames to a cached MP4 for browser playback."""
+        from settings import HDF5_DEFAULT_FPS, HDF5_VIDEO_CACHE_DIR
+
         file_path, demo_key, ep = self._episode_ref(episode_index)
-        stamp = f"{file_path.stat().st_mtime_ns}:{file_path.stat().st_size}:{episode_index}:{demo_key}:{camera_key}"
-        digest = hashlib.sha1(stamp.encode("utf-8")).hexdigest()[:16]
-        from settings import HDF5_VIDEO_CACHE_DIR
+        if camera_key not in ep.cameras:
+            raise ValueError(f"相机不存在：{camera_key}")
+        fps = float(self.inspect().fps or HDF5_DEFAULT_FPS)
 
-        cache_dir = HDF5_VIDEO_CACHE_DIR
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        out = cache_dir / f"{digest}.mp4"
-        if out.is_file() and out.stat().st_size > 0:
-            return out
+        def render(output: Path) -> None:
+            media.encode_frames_to_mp4(self.get_frames(episode_index, camera_key), output, fps)
 
-        with _video_locks_guard:
-            lock = _video_locks.setdefault(digest, threading.Lock())
-        with lock:
-            if out.is_file() and out.stat().st_size > 0:
-                return out
-            from settings import HDF5_DEFAULT_FPS
-
-            view = self.inspect()
-            fps = float(view.fps or HDF5_DEFAULT_FPS)
-            if view.extras.get("dialect") == "astribot":
-                with tempfile.TemporaryDirectory(prefix="embody-hdf5-") as tmp:
-                    tmp_out = Path(tmp) / "out.mp4"
-                    media.encode_frames_to_mp4(
-                        self.get_frames(episode_index, camera_key), tmp_out, fps
-                    )
-                    tmp_partial = out.with_name(out.name + ".part")
-                    shutil.move(str(tmp_out), tmp_partial)
-                    tmp_partial.replace(out)
-                if camera_key in ep.cameras:
-                    ep.cameras[camera_key].to_timestamp = ep.length / fps if fps else 0.0
-                return out
-            with _open_h5(file_path) as handle:
-                group = _group_for(handle, demo_key) if demo_key else (handle["data"] if "data" in handle else handle)
-                if "obs" not in group or camera_key not in group["obs"]:
-                    raise ValueError(f"相机不存在：{camera_key}")
-                dset = group["obs"][camera_key]
-                if getattr(dset, "ndim", 0) < 3:
-                    raise ValueError(f"相机帧维度异常：{dset.shape}")
-                sample = media.normalize_frame_uint8(np.asarray(dset[0]))
-                height, width = sample.shape[:2]
-
-                ffmpeg = _ffmpeg_exe()
-                with tempfile.TemporaryDirectory(prefix="embody-hdf5-") as tmp:
-                    tmp_out = Path(tmp) / "out.mp4"
-                    cmd = [
-                        ffmpeg,
-                        "-y",
-                        "-f",
-                        "rawvideo",
-                        "-pix_fmt",
-                        "rgb24",
-                        "-s",
-                        f"{width}x{height}",
-                        "-r",
-                        str(fps),
-                        "-i",
-                        "pipe:0",
-                        "-c:v",
-                        "libx264",
-                        "-preset",
-                        "veryfast",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-an",
-                        "-movflags",
-                        "+faststart",
-                        str(tmp_out),
-                    ]
-                    proc = subprocess.Popen(
-                        cmd,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
-                    )
-                    assert proc.stdin is not None and proc.stderr is not None
-                    try:
-                        # Stream frames in blocks so the whole camera array is
-                        # never resident in memory.
-                        total = int(dset.shape[0])
-                        block = 64
-                        for start in range(0, total, block):
-                            chunk = np.asarray(dset[start : start + block])
-                            for frame in chunk:
-                                proc.stdin.write(media.normalize_frame_uint8(frame).tobytes())
-                    except BrokenPipeError:
-                        pass
-                    finally:
-                        try:
-                            proc.stdin.close()
-                        except Exception:  # noqa: BLE001
-                            pass
-                    stderr = proc.stderr.read()
-                    code = proc.wait()
-                    if code != 0 or not tmp_out.is_file():
-                        detail = (stderr or b"").decode("utf-8", errors="ignore")[-400:]
-                        raise RuntimeError(f"HDF5 视频转码失败：{detail}")
-                    tmp_partial = out.with_name(out.name + ".part")
-                    shutil.move(str(tmp_out), tmp_partial)
-                    tmp_partial.replace(out)
-            # Keep duration metadata consistent for UI.
-            duration = float(ep.length / fps) if fps else 0.0
-            if camera_key in ep.cameras:
-                ep.cameras[camera_key].to_timestamp = duration
-            return out
+        return media.cached_video(
+            HDF5_VIDEO_CACHE_DIR, file_path, (episode_index, demo_key, camera_key, fps), render
+        )
 
     def export_subset(
         self,
@@ -672,11 +552,7 @@ class Hdf5Adapter(DatasetAdapter):
         output = output.expanduser().resolve()
         if output.suffix.lower() not in {".hdf5", ".h5"}:
             output = output.with_suffix(".hdf5")
-        if output.exists():
-            raise FileExistsError(f"目标已存在：{output}")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        staging = _new_staging_file(output)
-        try:
+        with staged_dataset_file(output) as staging:
             with h5py.File(staging, "w") as dst_f:
                 dst_data = dst_f.create_group("data")
                 copied_env = False
@@ -692,10 +568,6 @@ class Hdf5Adapter(DatasetAdapter):
                             for attr_key, attr_val in src_f["data"].attrs.items():
                                 dst_data.attrs[attr_key] = attr_val
                             copied_env = True
-            _publish_staging_file(staging, output)
-        except BaseException:
-            staging.unlink(missing_ok=True)
-            raise
         manifest = {
             "version": 1,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -749,13 +621,9 @@ class Hdf5Writer(DatasetWriter):
         output = output.expanduser().resolve()
         if output.suffix.lower() not in {".hdf5", ".h5"}:
             output = output.with_suffix(".hdf5")
-        if output.exists():
-            raise FileExistsError(f"目标已存在：{output}")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        staging = _new_staging_file(output)
         total_episodes = 0
         total_frames = 0
-        try:
+        with staged_dataset_file(output) as staging:
             with h5py.File(staging, "w") as handle:
                 data = handle.create_group("data")
                 for idx, ep in enumerate(episodes):
@@ -789,10 +657,6 @@ class Hdf5Writer(DatasetWriter):
                     total_episodes += 1
                     total_frames += length
                 data.attrs["total"] = total_episodes
-            _publish_staging_file(staging, output)
-        except BaseException:
-            staging.unlink(missing_ok=True)
-            raise
         return {
             "output": str(output),
             "totalEpisodes": total_episodes,

@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from datasets.detect import detect_format
+from datasets.detect import dataset_brief, detect_format, list_entries
 from datasets.view import FORMAT_HDF5, FORMAT_LEROBOT_V21, FORMAT_LEROBOT_V3, FORMAT_MCAP
 
 
@@ -89,3 +89,27 @@ def test_detect_mcap_nested_shard_dir(tmp_path: Path):
     (parent / "clean_bowl" / "00001").mkdir(parents=True)
     (parent / "clean_bowl" / "00001" / "a.mcap").write_bytes(b"\x89MCAP0\r\n")
     assert detect_format(parent) is None
+
+
+def test_listing_groups_recordings_by_format_and_prioritizes_hdf5(tmp_path: Path):
+    shard = tmp_path / "shard"
+    shard.mkdir()
+    (shard / "nested.h5").touch()
+    (tmp_path / "top.mcap").touch()
+    assert detect_format(tmp_path) == FORMAT_HDF5
+    for name in ("b.hdf5", "a.h5", ".ignore", "notes.txt"):
+        (tmp_path / name).touch()
+    rows = list_entries(tmp_path)
+    assert [row["name"] for row in rows] == ["shard", "a.h5", "b.hdf5", "top.mcap"]
+    assert [row["isDataset"] for row in rows] == [True, False, False, True]
+    assert rows[1]["format"] == FORMAT_HDF5 and "brief" not in rows[1]
+
+
+def test_cached_label_summary_tracks_atomic_replacement(tmp_path: Path):
+    labels = tmp_path / "labels.jsonl"
+    labels.write_text('{"episode_index":1,"tags":["a"]}', encoding="utf-8")
+    assert dataset_brief(tmp_path, FORMAT_HDF5)["labels"]["topTags"][0]["tag"] == "a"
+    newer = tmp_path / "new"
+    newer.write_text('{"episode_index":2,"tags":["b"]}', encoding="utf-8")
+    newer.replace(labels)
+    assert dataset_brief(tmp_path, FORMAT_HDF5)["labels"]["topTags"][0]["tag"] == "b"

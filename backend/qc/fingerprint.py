@@ -16,7 +16,16 @@ def dataset_id(path: Path) -> str:
 def _stat_payload(path: Path) -> dict[str, Any]:
     try:
         stat = path.stat()
-        return {"path": str(path), "size": stat.st_size, "mtimeNs": stat.st_mtime_ns}
+        # Copies may preserve size and mtime. Also catch replacement at the
+        # same path and in-place edits with a restored timestamp on Linux.
+        return {
+            "path": str(path),
+            "size": stat.st_size,
+            "mtimeNs": stat.st_mtime_ns,
+            "ctimeNs": stat.st_ctime_ns,
+            "device": stat.st_dev,
+            "inode": stat.st_ino,
+        }
     except OSError:
         return {"path": str(path), "missing": True}
 
@@ -37,7 +46,7 @@ def dataset_fingerprint(dataset: Path, view: Any) -> str:
         root = dataset.parent
     else:
         root = dataset
-        for relative in ("meta/info.json", "meta/episodes.jsonl", "meta/tasks.jsonl"):
+        for relative in ("meta/info.json", "meta/episodes.jsonl", "meta/tasks.jsonl", "meta/tasks.parquet"):
             candidate = root / relative
             if candidate.exists():
                 _record_file(files, candidate)
@@ -79,6 +88,7 @@ def dataset_fingerprint(dataset: Path, view: Any) -> str:
                 "index": ep.episode_index,
                 "length": ep.length,
                 "duration": ep.duration,
+                "tasks": getattr(ep, "tasks", []),
                 "cameras": cameras,
                 "extras": extras,
             }

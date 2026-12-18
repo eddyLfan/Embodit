@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import tempfile
@@ -10,6 +9,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+from compat import exclusive_file_lock, open_lock_file, replace_file
 
 from .schema import PRESET_TAGS, validate_label
 
@@ -26,12 +27,8 @@ def _file_lock(path: Path) -> Iterator[None]:
     """Exclusive advisory lock guarding read-modify-write cycles."""
     lock_path = path.with_name(f".{path.name}.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("w") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    with open_lock_file(lock_path) as handle, exclusive_file_lock(handle):
+        yield
 
 
 def load_labels(path: Path) -> list[dict[str, Any]]:
@@ -63,7 +60,7 @@ def _save_labels_unlocked(path: Path, labels: list[dict[str, Any]]) -> Path:
                 handle.write(json.dumps(item, ensure_ascii=False) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -102,13 +99,23 @@ def identity(item: dict[str, Any]) -> tuple:
 
 
 def upsert_label(path: Path, label: dict[str, Any]) -> list[dict[str, Any]]:
-    label = validate_label(label)
+    return upsert_labels(path, [label])
+
+
+def upsert_labels(path: Path, updates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Apply an entire edit in one locked rewrite, preserving last-write order."""
+    by_id = {}
+    for raw in updates:
+        label = validate_label(raw)
+        key = identity(label)
+        by_id.pop(key, None)
+        by_id[key] = label
     path = path.expanduser().resolve()
+    if not by_id:
+        return load_labels(path)
     with _file_lock(path):
-        labels = load_labels(path)
-        new_id = identity(label)
-        kept = [item for item in labels if identity(item) != new_id]
-        kept.append(label)
+        kept = [item for item in load_labels(path) if identity(item) not in by_id]
+        kept.extend(by_id.values())
         _save_labels_unlocked(path, kept)
     return kept
 

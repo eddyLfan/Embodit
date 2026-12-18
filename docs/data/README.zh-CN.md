@@ -6,6 +6,8 @@ Embodit 提供本地机器人数据浏览、复核、标注、自动质检、转
 
 ## 1. 启动与路径范围
 
+Windows 可双击 [embodit.cmd](../../embodit.cmd)，或在 PowerShell 运行 `.\embodit.cmd "D:\机器人数据"`。目录栏可切换盘符，导出和合并使用工作台所在电脑的绝对路径。Linux 和 WSL 使用以下命令。
+
 ```bash
 bash embodit.sh start /path/to/datasets
 ```
@@ -52,6 +54,8 @@ Embodit 明确区分三类状态：
 
 Review 文件必须为 v2 或 v3、文件名以 `.review.json` 结尾；覆盖已有文件时必须属于同一数据集。隔离原因来自 [`../../config/data/review.json`](../../config/data/review.json)。原因 ID 一经使用不要改名，停用时设置 `enabled: false`。
 
+批量决定作用于所有匹配的 Episode，包含其他页。撤销可恢复上一次单条或批量决定及隔离原因。
+
 标签路径固定为：
 
 - 目录数据集：`<dataset>/labels.jsonl`；
@@ -69,7 +73,7 @@ Web UI 可创建 Episode 与区间标签；后端 schema 还接受 Frame 标签�
 | `standard` | 完整性、冻结、曝光、模糊、相机抖动、运动与夹爪检查 | 日常扫描 |
 | `deep` | 更高采样率与分辨率 | 最终审计 |
 
-报告包含生效配置、轻量数据指纹、Detector 版本、Finding、证据区间、阈值、覆盖率和复核审计。该指纹由路径、大小、mtime 与结构信息组成，不是内容的密码学哈希。
+启用缓存后，数据指纹、配置和检测器版本一致时可复用自动检测结果。新报告独立保存，人工决定与复核记录留在原报告。指纹依据文件元数据、数据结构和任务文本计算，不对视频做全文哈希。
 
 | 字段 | 含义 |
 |---|---|

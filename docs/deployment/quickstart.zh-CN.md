@@ -2,7 +2,25 @@
 
 Embodit 管理模型、本体和测试会话。模型与本体只实现 Python 接口；部署逻辑不依赖模型家族、关节数或厂商 SDK。数据工作台不受影响。
 
-## 最小配置
+## Windows 管理两台 Linux 主机
+
+1. 将 [robot.json](../../config/deployment/ssh/robot.json) 和 [model.json](../../config/deployment/ssh/model.json) 复制到 `config/local/`。已有同名文件时另取文件名，保持 `config_id` 唯一。
+2. 两端使用 `connection=ssh` 和 `auth.type=key`。填写 Windows 可直达的 `host.address`、`port` 和 `user`。地址用可解析的主机名或 IP，不能用 SSH 别名。`auth.identity_file` 和可选的 `adapter.source_file` 用 Windows 绝对路径。远端 SDK、模型源码、解释器和权重使用 Linux 路径。
+3. 本体需要 systemd。填写适配器、观测映射和真实的动作维数、顺序、限位与步长。**切勿直接使用示例限位**。
+4. 模型模板采用 `host.service_manager=ssh`。模型机需要 Linux、Bash、`python3` 和模型运行环境，无需 systemd。退出工作台服务会关闭前台 SSH 会话并停止模型，断网时回收可能延迟。
+
+### 在模型配置中选择推理路径
+
+| 模型 `host.tunnel_via` | 适用情况 | 启动行为 |
+|---|---|---|
+| `robot`（默认） | 本体能通过 SSH 访问模型机。若本体访问同一模型机时使用不同的地址或端口，可另填 `host.tunnel_address` 或 `host.tunnel_port`。 | 本体生成隧道密钥，工作台将受限公钥写入模型账户的 `authorized_keys`。 |
+| `workbench` | 只有 Windows 能访问两端。两端使用不同的 SSH 地址或端口并以密钥认证，省略 `tunnel_address` 和 `tunnel_port`。 | 推理流量经过 Windows，工作台须保持在线。模型机上不会安装本体隧道公钥。 |
+
+选择工作台转发时，在 **model.json** 的 `host` 内增加 `"tunnel_via": "workbench"`。本体的 `tunnel.local_bind` 和模型的 `endpoint.bind` 均保持默认值 `127.0.0.1`。
+
+打开「真机部署 → 连接与任务」，选择两份配置并点「连接预检」。预检检查 SSH 登录、所选服务管理方式和模型路径。默认路径还会检查本体到模型 SSH 端口的 TCP 连通性。预检不启动服务、不安装隧道密钥，也不验证 SSH 转发权限。连接本体时可能上电或移动至初始位姿，请先确认现场条件。
+
+## Linux 本机最小配置
 
 复制 `config/deployment/model.minimal.json` 和 `robot.minimal.json` 到 `config/local/`，填写实际路径、适配器入口和本体动作约束。文件名可自定，`config_id` 必须唯一。模型配置约 10 行，本体配置只需适配器、动作约束和控制频率。省略版本、空对象、重复启动命令、健康检查和本机 SSH 信息。
 
@@ -19,7 +37,7 @@ Embodit 管理模型、本体和测试会话。模型与本体只实现 Python �
 }
 ```
 
-SSH 是管理连接；模型与本体客户端同机时，推理自动使用本地 HTTP，无需环回 SSH。分机时由本体客户端通过持久 SSH 隧道访问模型，无需对公网开放推理端口。主机地址必须从相应通信发起端可达。SDK 本体的精简配置不需要 ROS；已有 ROS 完整配置继续兼容。
+模型与本体客户端同机时，推理使用本地 HTTP。分机时默认由本体通过 SSH 隧道访问模型，无需向公网开放推理端口。SDK 本体的精简配置无需 ROS，已有 ROS 完整配置继续兼容。详见[部署指南](README.zh-CN.md)。
 
 配置校验与组合（不启动服务）：
 

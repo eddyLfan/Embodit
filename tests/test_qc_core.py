@@ -510,6 +510,12 @@ def test_sqlite_report_query_review_and_selection(tmp_path: Path) -> None:
     assert report_summary["detectors"][0]["coverage"] == 100.0
     assert report_summary["detectors"][0]["skippedCount"] == 0
     assert [row["episodeIndex"] for row in query_episodes(report, {"decision": "pass"})["episodes"]] == [1]
+    page = query_episodes(report, {"episodeIndices": [0, 0, 99]})
+    assert page["total"] == 1 and page["episodes"][0]["findingCount"] == 1
+    assert query_episodes(report, {"episodeIndices": []})["total"] == 0
+    for invalid in ("1", [True], [-1], [2**63], list(range(501))):
+        with pytest.raises(ValueError, match="episodeIndices"):
+            query_episodes(report, {"episodeIndices": invalid})
     selection = selected_episode_indices(report, {})
     assert selection["episodes"] == [1]
     assert selection["invalidEpisodes"] == [0]

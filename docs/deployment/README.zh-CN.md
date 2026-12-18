@@ -1,6 +1,6 @@
 # 真机部署层使用指南
 
-> 同机模型与本体客户端现在自动直连，SDK 精简配置无需 ROS。下文 SSH 转发说明仅适用于分机部署。
+> 模型与本体客户端同机时通过本地 HTTP 直连，分机时使用 SSH 转发。SDK 精简配置无需 ROS。
 
 [工作台最小配置与测试流程 / Quick start](quickstart.zh-CN.md)
 
@@ -10,6 +10,8 @@
 
 ## 1. 先确认三个逻辑角色
 
+Windows 可作为工作台主机。本体和模型服务运行在 Linux 上，使用 OpenSSH 密钥认证。将 `identity_file` 和 `adapter.source_file` 填为 Windows 本地绝对路径。远端程序、工作目录与权重路径按 Linux 主机填写。下文的本地 systemd 示例只适用于 Linux 工作台。
+
 部署前先确定 Embodit、本体和模型分别运行在哪台机器上：
 
 ```text
@@ -18,14 +20,14 @@ Embodit Host [Web UI / 配置 / 预检 / 编排 / 日志]
   └─ local 或 SSH → Robot Host
                         ├─ ROS Bringup 或厂商 SDK
                         ├─ Robot Client：采集 observation、校验 action、控制本体
-                        └─ SSH local-forward → Model Host
+                        └─ 推理 → Model Host（直连或经工作台转发）
 ```
 
 - `local` 永远表示“与 Embodit 进程在同一台机器”，不是“在同一局域网”。
 - `ssh` 表示 Embodit 通过 SSH 管理另一台机器。
 - Robot Host 是运行 ROS/SDK 和 Robot Client 的计算节点；如果厂商控制器不能运行这些程序，应增加 Jetson/IPC 作为 Robot Host。
-- Embodit 只做控制面，不进入实时控制闭环；Robot Client 和本体独立安全链路负责动作执行与安全。
-- 分机推理由 Robot Host 主动建立到 Model Host 的 SSH 隧道，因此必须满足 Robot Host → Model Host 的 SSH 网络可达性；同机推理自动直连。
+- 动作由本体上的 Robot Client 执行。所有连接方式都需要本体独立的安全链路。
+- 分机时默认由本体主动建立到模型机的 SSH 隧道。模式 C 也可选择经工作台转发。
 
 配置仍然分为两份可复用组件和一份运行配置：Robot Config、Model Config，以及组合生成的 Recipe v2。
 
@@ -123,19 +125,18 @@ export ROBOT_SSH_PASSWORD='<robot-password>'
 
 ### 2.3 模式 C：Embodit、本体和模型三端分离
 
-Robot Config 和 Model Config 都使用 `connection: ssh`。网络必须同时满足：
+使用[本体模板](../../config/deployment/ssh/robot.json)和[模型模板](../../config/deployment/ssh/model.json)。两端设置 `connection=ssh` 和 `auth.type=key`。填写工作台能直接访问的主机名或 IP 及端口，不能用 SSH 别名。
 
-- Embodit Host → Robot Host SSH；
-- Embodit Host → Model Host SSH；
-- Robot Host → Model Host SSH。
+本体使用 systemd。模型模板设置 `host.service_manager=ssh`，通过前台 SSH 会话运行模型。模型机需要 Linux、Bash、`python3` 和模型环境，无需 systemd。该模式下模型的 `endpoint.bind` 必须为 `127.0.0.1`。`external` 模型需使用 systemd。退出工作台服务会停止前台模型，断网时回收可能延迟。
 
-Robot Config 使用模式 B 的 SSH `host`，Model Config 使用模式 A 的 SSH
-`host`，分别填写两台目标主机的地址、用户和认证，然后设置对应凭据：
+推理路径可在模型配置的 `host` 对象中单独选择。
 
-```bash
-export ROBOT_SSH_PASSWORD='<robot-password>'
-export MODEL_SSH_PASSWORD='<model-password>'
-```
+| `tunnel_via` | 网络条件 | 启动行为 |
+|---|---|---|
+| `robot`（默认） | 本体能通过 SSH 访问模型机。可选填本体使用的 `tunnel_address` 和 `tunnel_port`。 | 模型机上会安装本体隧道的受限公钥。 |
+| `workbench` | 工作台通过密钥连接两个不同的 SSH 地址或端口。省略 `tunnel_address` 和 `tunnel_port`。 | 推理流量经工作台转发，工作台须保持在线。模型机上不会安装本体隧道公钥。 |
+
+选择工作台转发时，在 **model.json** 的 `host` 中加入 `"tunnel_via": "workbench"`。本体的 `tunnel.local_bind` 和模型的 `endpoint.bind` 都必须为 `127.0.0.1`。若工作台运行在 Windows 上，观测和预测结果都将经过这台 Windows 电脑。
 
 ### 2.4 模式 D：Embodit、本体和模型完全同机
 
@@ -145,10 +146,10 @@ export MODEL_SSH_PASSWORD='<model-password>'
 
 | 设备 | 必需条件 |
 |---|---|
-| Embodit Host | Linux、Python 3.10+、uv、OpenSSH client、可写项目目录 |
-| Robot Host | Python 3、systemd/systemd-run、OpenSSH client、ssh-keygen/ssh-keyscan、ROS 或厂商 SDK、独立硬件限位与急停 |
+| Embodit Host | Windows + pip 或 Linux + uv，Python 3.10+、可写项目目录。远程管理需要 OpenSSH 客户端。 |
+| Robot Host | Linux、Python 3、systemd/systemd-run、ROS 或厂商 SDK、独立硬件限位与急停。本体主动建立隧道时还需要 OpenSSH 客户端、ssh-keygen 和 ssh-keyscan。 |
 | 远端 Robot Host | 在上述条件之外，还需 OpenSSH server，允许 Embodit 登录 |
-| Model Host | systemd、Provider 运行环境、Checkpoint；远端模型还需 OpenSSH server |
+| Model Host | Linux、模型运行环境、权重、systemd 或前台 SSH 会话。远端模型还需要 OpenSSH 服务端。 |
 | 本地目标 | Config 中的 `host.user` 必须等于运行 Embodit 的用户；使用 user systemd 时 `systemctl --user` 和 `systemd-run --user` 必须可用 |
 
 模型 `endpoint.bind` 默认保持 `127.0.0.1`，不要为了跨机访问而改成公网监听；跨机访问由受限 SSH 隧道完成。
@@ -156,6 +157,8 @@ export MODEL_SSH_PASSWORD='<model-password>'
 ## 3. 按选定模式准备配置并启动
 
 ### 3.1 复制配置模板
+
+Windows 请按[分机接入步骤](quickstart.zh-CN.md)操作。以下命令用于 Linux 工作台。
 
 ```bash
 mkdir -p config/local
@@ -181,7 +184,7 @@ chmod 600 config/local/my-robot.json config/local/my-model.json
 | `initial_pose` | 真实安全位姿、关节顺序、单位和容差 |
 | `robot.client` | `ros2_standard`、`python_adapter` 或自定义 Client，以及观测映射和控制器 |
 | `action.limits` | 设备真实绝对限位、逐步变化限位和动作维度 |
-| `tunnel.local_port` | Robot Client 访问模型的本地端口；模式 D 必须避开模型端口 |
+| `tunnel.local_port` | Robot Client 访问模型的本地端口，模式 D 不使用 |
 
 ### 3.3 修改 Model Config
 
@@ -241,10 +244,12 @@ Embodit 使用明文 HTTP 和 Bearer Token，不内置 TLS。不要把 Web 或�
 | `user` | 是 | 目标主机用户名；不能含空格或 `@` |
 | `auth` | SSH 是 | 见下表；`local` 禁止填写 |
 | `connect_timeout_s` | 否 | SSH 连接超时，默认 `8`，范围 `1..60` |
-| `host_key_policy` | 否 | `accept-new` 或 `strict`；稳定环境建议 `strict` |
-| `service_manager` | 否 | `system` 或 `user`；决定使用 system/user systemd |
+| `host_key_policy` | 否 | `accept-new`、`strict` 或 `openssh`；openssh 复用 Windows 用户的 ~/.ssh/known_hosts，稳定环境建议 `strict` |
+| `service_manager` | 否 | `system` 或 `user` 使用 systemd。远端模型也支持 `ssh` 前台会话。 |
+| `tunnel_via` | 仅模型 | `robot`（默认）或 `workbench`，见第 2.3 节 |
+| `tunnel_address`、`tunnel_port` | 仅模型 | 本体主动建立隧道时访问同一模型机的备用 SSH 地址和端口 |
 
-SSH 认证三选一。
+Windows 和工作台转发模式均要求密钥认证。Linux 工作台使用默认推理路径时也支持密码认证。
 
 密钥：
 
@@ -579,7 +584,7 @@ class MyVLA:
 
 `entrypoint` 写成 `module:ClassName`。也可以指向工厂函数 `create_model(checkpoint, **load_kwargs)`。默认方法名是 `load` 和 `predict`，可用 `load_method/predict_method` 修改。
 
-输入是 Robot Client 生成的字典；二进制图像会被恢复为 bytes。输出必须为有限数值二维数组 `[horizon][width]`。Embodit 负责 `/health`、`/infer`、序列化、大小限制和 systemd 托管。
+输入是 Robot Client 生成的字典，二进制图像会被恢复为 bytes。输出必须为有限数值二维数组 `[horizon][width]`。Embodit 提供 `/health`、`/infer`、序列化和大小限制，并按所选方式托管模型。
 
 ### 8.3 OpenPI / LeRobot / StarVLA
 
@@ -609,7 +614,7 @@ class MyVLA:
 | `health_path` | 模型健康路径，默认 `/health` |
 | `startup_timeout_s` | 隧道健康超时 |
 
-组合后的 Recipe 还包含 `source_host`（固定 `robot`）、`destination_host`（固定 `model`）、`remote_bind`（来自 `endpoint.bind`）和 `remote_port`（来自 `endpoint.port`）。组件 Config 不手填这些字段。Embodit 在本体生成部署专用 Ed25519 key，只允许转发声明的模型端口，并维护独立 `known_hosts`。
+组合时自动填写 `source_host`（`robot`）、`destination_host`（`model`）、`remote_bind`（取自 `endpoint.bind`）和 `remote_port`（取自 `endpoint.port`）。仅当本体主动建立 SSH 隧道时，Embodit 才会在本体生成部署专用 Ed25519 密钥，限制其仅转发声明的模型端口，并维护独立的 `known_hosts`。
 
 `runtime`：
 
@@ -628,19 +633,19 @@ class MyVLA:
 
 - Recipe schema；
 - 本地/SSH 主机连通性、用户和基础命令；
-- system/user systemd manager 可读；
+- 仅对使用 systemd 的主机检查相应服务管理权限；
 - 模型 workdir、Checkpoint/source、Python 可用；
 - ROS setup 和 CLI 可用；
 - ROS 已运行时，检查 graph、类型、频率和新鲜度；未运行时给 warning。
 
-预检不会创建隧道、启动服务、上电或发送动作。正式启动仍按顺序强制复检：
+本体主动建立隧道时，预检还会检测本体到模型 SSH 端口的 TCP 连通性。**预检不验证 SSH 转发权限**，也不会创建隧道、安装密钥、启动服务、上电或发送动作。正式启动按所选路径复检。
 
 ```text
-主机/systemd 预检
-→ 隧道凭据
+主机与服务管理方式预检
+→ 隧道凭据（仅本体主动建立 SSH 隧道时）
 → Model Runner + checkpoint
 → 模型直连 health
-→ 本体 SSH tunnel + tunnel health
+→ 推理路径及健康检查
 → ROS Bringup
 → graph/type/rate/freshness
 → power_on
@@ -689,7 +694,7 @@ Web 只会从已就绪且安全检查通过的 Dry Run 发起 Live 切换。CLI 
 
 ## 12. 日志与故障排查
 
-受管 systemd unit（可能位于本机或远端）：
+以下服务单元仅适用于 systemd 托管的组件。使用前台 SSH 模型或工作台转发时，在工作台查看 Model 或 Tunnel 日志。
 
 ```text
 embodit-model-<deployment-id>.service
@@ -707,10 +712,10 @@ bash embodit.sh recipe-validate /tmp/my-deployment.json
 
 | 失败位置 | 首要检查 |
 |---|---|
-| host/systemd | local/SSH 连接方式、SSH 认证与 host key、用户、system/user manager 权限 |
+| 主机与服务管理 | SSH 认证和主机密钥、systemd 权限。前台模型检查 Linux、Bash 和 Python 3。 |
 | model environment | workdir、Python、Checkpoint、CUDA、Provider 依赖 |
 | model health | 权重加载日志、输入 schema、端口占用 |
-| tunnel | 本体到模型 SSH 地址、端口、authorized key 限制 |
+| tunnel | 默认路径检查本体到模型机的 SSH 地址、端口和公钥限制。工作台转发检查工作台连接及两端转发权限。 |
 | ROS readiness | setup 顺序、Domain ID/Master URI、名称、类型、频率、header 时间 |
 | initial pose | 关节顺序、单位、控制器状态、实测容差 |
 | client safety | action shape、NaN/Inf、绝对限位、max_step、watchdog |

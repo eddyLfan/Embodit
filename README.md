@@ -1,255 +1,112 @@
-<div align="center">
-  <img src="images/Embodit_logo.png" alt="Embodit" width="180">
-  <h1>Embodit</h1>
-  <p><strong>A local-first workspace for embodied-data curation and robot-model deployment.</strong></p>
-  <p><strong>English</strong> · <a href="README.zh-CN.md">中文</a></p>
-  <p>
-    <a href="docs/data/README.md">Data guide</a> ·
-    <a href="docs/deployment/README.md">Deployment guide</a> ·
-    <a href="CONTRIBUTING.md">Contributing</a> ·
-    <a href="SECURITY.md">Security</a>
-  </p>
-</div>
+# Embodit
 
-> [!IMPORTANT]
-> Embodit is a pre-1.0 engineering toolkit. The data workspace is intended for
-> reproducible local processing; robot deployment remains experimental and is
-> not a real-time controller or hardware safety system. Back up important data,
-> validate every device-specific limit, and keep a physical emergency stop
-> within reach during live experiments.
+**English** · [中文](README.zh-CN.md) · [Data guide](docs/data/README.md) · [Deployment guide](docs/deployment/README.md) · [Security](SECURITY.md)
 
-## Overview
-
-Real-world robot development is a loop: inspect collected data, find quality
-problems, prepare the next training set, load a model, validate its inputs and
-actions, run a controlled evaluation, and feed the result back into data
-curation. These steps often live in unrelated scripts and terminals. Embodit
-brings them into one local service and one reproducible configuration model.
-
-![Embodit workflow](images/Flowchart.png)
-
-Embodit does **not** replace a collection SDK, training framework, robot driver,
-access-control gateway, or independent hardware safety chain.
-
-## Capabilities
-
-| Area | Included |
-|---|---|
-| Dataset inspection | LeRobot v2.1/v3, recognized RoboMimic/Astribot-style HDF5, and MCAP; timeline-aligned cameras, task text, state, and action series |
-| Data governance | `pass/review/quarantine` decisions, episode/interval labels, configurable reasons, automatic QC, finding review, CSV reports |
-| Data processing | Native subset export, fidelity-aware conversion, and strict same-format merge |
-| Model integration | Custom Python models, OpenPI, LeRobot, StarVLA, or an existing compatible service; model weights are not bundled |
-| Robot deployment | Composable Robot/Model Configs, Recipe v2, SSH/systemd orchestration, restricted model tunnel, ROS readiness, Dry Run, offline single-frame evaluation, Live mode, monitoring, rollback, and emergency software stop |
-
-### Supported dataset formats
-
-| Format | Browse / applicable QC | Native subset | Cross-format conversion | Strict merge |
-|---|:---:|:---:|:---:|:---:|
-| LeRobot v2.1 | ✓ | ✓ | ✓ | ✓ |
-| LeRobot v3 | ✓ | ✓ | ✓ | ✓ |
-| HDF5 (`.h5`, `.hdf5`) | ✓ | ✓ | ✓ | ✓ |
-| MCAP file or directory | ✓ | ✓ | ✓ | ✓ |
-
-Native subsets preserve the source format. Cross-format conversion may rebuild
-metadata, transcode media, synthesize timestamps, or omit source-specific
-topics; every conversion writes a report describing known losses. See the
-[data fidelity notes](docs/data/README.md#5-subset-export-and-fidelity).
-
-## Requirements
-
-Core workspace:
-
-- Linux with Bash;
-- Python 3.10 or newer (`python3` on `PATH`);
-- [uv](https://docs.astral.sh/uv/);
-- a modern desktop browser;
-- Git for cloning and optional model submodules.
-
-Robot deployment additionally requires a usable systemd manager on each target.
-Remote targets require OpenSSH access; a robot colocated with Embodit may run
-directly as a local target. ROS, CUDA, provider-specific Python environments,
-checkpoints, and vendor SDKs are optional components that must be installed
-separately for the workflows that use them.
-
-Embodit is an application repository (`tool.uv.package = false`), not a PyPI
-library. Use `embodit.sh` as the supported service and deployment entry point.
+A local workbench for reviewing robot datasets, preparing training data and evaluating models on recorded observations or a real robot.
 
 ## Quick start
+
+### Windows
+
+Install 64-bit Python 3.10+ with pip (3.12 recommended). Double-click [embodit.cmd](embodit.cmd) to prepare a separate `.venv-windows` environment and open the workbench. To choose a dataset directory from PowerShell, run
+
+```powershell
+.\embodit.cmd "D:\Robot data"
+```
+
+The service listens on loopback with an automatic port. Use `--port 8765`, `--no-browser` or `.\embodit.cmd --check` as needed. Keep the window open. End deployment before pressing Ctrl+C to exit. Each checkout has separate caches and job history under `%LOCALAPPDATA%\Embodit`.
+
+### Linux / WSL
+
+Use Bash, Git, Python 3.10+ (`python3`), [uv](https://docs.astral.sh/uv/) and a modern browser.
 
 ```bash
 git clone https://github.com/eddyLfan/Embodit.git
 cd Embodit
-
-# DATA_ROOT is the initial directory shown by the local workspace.
 bash embodit.sh start /path/to/datasets
 ```
 
-The first start synchronizes the locked **core** environment before launching
-the service. Later starts skip synchronization while `pyproject.toml` and
-`uv.lock` are unchanged. The terminal prints a URL such as
-`http://localhost:8765/?token=...`; the first request exchanges the token for a
-30-day HttpOnly cookie and redirects to a URL without the token.
+Replace the path with your dataset directory. The first start installs the core dependencies from `uv.lock`.
+Open the URL printed in the terminal. The first visit exchanges its token for a 30-day HttpOnly cookie.
+Keep the URL private. The token grants access to both data and deployment APIs.
 
-Prepare dependencies without starting the service:
+## Review data
 
-```bash
-bash embodit.sh setup
-```
+Open LeRobot v2.1/v3, supported RoboMimic or Astribot HDF5 layouts, or MCAP files and directories.
 
-Use a trusted package mirror when needed:
+1. Search the current directory, filter by format and page through episodes. Play state and action signals with or without video.
+2. Label a whole episode or save multiple tagged intervals together. Run QC, review findings and undo the last manual decision, including a batch edit.
+3. Save decisions to `*.review.json`. Labels use `labels.jsonl` in a dataset directory or `<filename>.labels.jsonl` beside a single file.
+4. Export selected episodes, convert formats or merge compatible datasets of the same format. Check the conversion report for data loss.
 
-```bash
-EMBODIT_PYPI_MIRROR=tsinghua bash embodit.sh setup
+QC, conversion and merge jobs keep running when the browser closes. See the [data guide](docs/data/README.md) for format limits, reports and retention.
 
-# Or any trusted PEP 503 Simple Index.
-EMBODIT_PYPI_MIRROR=https://mirror.example/simple bash embodit.sh setup
-```
+## Deploy a model
 
-`uv.lock` continues to pin package versions and hashes. Native uv index
-configuration and `EMBODY_PROXY` are also supported.
+> [!WARNING]
+> Robot deployment is experimental. A Recipe can power on the robot or move it to its initial pose **before Dry Run**.
+> Live, hardware replay and pose return can move the robot. Verify joint order, units and limits on site and keep a physical emergency stop within reach.
 
-### Service commands
+**Windows managing two Linux hosts** — Copy the [robot](config/deployment/ssh/robot.json) and [model](config/deployment/ssh/model.json) templates to `config/local/`. Use OpenSSH keys and directly reachable hostnames or IPs and ports. SSH aliases are unsupported. Prepare the model environment, checkpoints, drivers and ROS separately.
 
-```bash
-bash embodit.sh status
-bash embodit.sh logs 100
-bash embodit.sh logs -f
-bash embodit.sh restart /path/to/datasets
-bash embodit.sh stop
+The robot needs systemd. The model template uses `host.service_manager=ssh` with Bash and Python 3, so the model host can run without systemd. Exiting the workbench stops the foreground model. Network loss can delay cleanup.
 
-# Stop the service before a real cleanup.
-bash embodit.sh clean --expired --dry-run
-bash embodit.sh clean --expired
-bash embodit.sh clean --cache
-bash embodit.sh clean --all
-```
+By default the robot connects to the model host over SSH. If it cannot, set `host.tunnel_via` to `workbench` in the model config. Inference then passes through Windows, which must stay online. Follow the [setup guide](docs/deployment/quickstart.md) and run **Setup → Preflight**. Preflight does not verify forwarding permissions.
 
-Cleanup only targets Embodit-managed cache paths. It does not delete dataset
-outputs, labels, review files, deployment state, the virtual environment, or
-the service token/log.
-
-### Common environment variables
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `EMBODY_ROOT` | current directory | Initial data root when `start` has no path argument |
-| `EMBODY_HOST` | `127.0.0.1` | Bind address |
-| `EMBODY_PORT` | `8765` | Web port |
-| `EMBODY_PUBLIC_HOST` | `localhost` | Host printed in the browser URL |
-| `EMBODY_TOKEN` | generated/persisted | Explicit bearer token |
-| `EMBODY_PROXY` | unset | HTTP(S) proxy for environment setup |
-| `EMBODIT_SANDBOX` | automatic for non-loopback | Restrict client-supplied data paths to `DATA_ROOT` |
-| `EMBODIT_STATE_DIR` | `.embodit/` | PID, URL, token, environment stamp, and service log |
-| `EMBODIT_CACHE_DIR` | `.embodit_cache/` | Media cache, jobs, QC reports, and deployment state |
-| `EMBODIT_REVIEW_CONFIG` | `config/data/review.json` | Review-reason configuration |
-
-The full data-specific environment reference is in the
-[data guide](docs/data/README.md#1-start-and-path-scope).
-
-## Data workflow
-
-1. Start Embodit with a directory that contains the datasets and intended
-   output locations.
-2. Inspect episode metadata, cameras, task text, and state/action signals.
-3. Run automatic QC, then review findings and final episode decisions.
-4. Save review progress to `*.review.json`; labels use the dataset's fixed
-   sidecar (`labels.jsonl` for directory datasets or
-   `<filename>.labels.jsonl` for file datasets).
-5. Export selected episodes, convert formats, or strictly merge compatible
-   datasets into a new output path.
-
-QC, conversion, and merge run in detached workers. Closing the
-browser does not stop them. Details, fidelity limits, thresholds, and cleanup
-policy are documented in the [data guide](docs/data/README.md).
-
-## Model and robot workflow
-
-Initialize the provider source you plan to use; skip this for a standalone
-custom Python provider or an existing external model service. For example:
+For local Linux services, copy the [robot](config/deployment/robot.minimal.json) and [model](config/deployment/model.minimal.json) templates into the private configuration directory.
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --recursive third_party/models/lerobot
-git submodule status --recursive
+mkdir -p -m 700 config/local
+cp -n config/deployment/{robot,model}.minimal.json config/local/
 ```
 
-Copy both component templates into the non-recursive discovery directory:
+Set unique `config_id` values, paths, adapter entrypoints, observation mappings and device limits.
+See the [setup guide](docs/deployment/quickstart.md) or [Astribot S1 profiles](config/deployment/assets/README.md).
+Compose and validate a Recipe without starting the managed services.
 
 ```bash
-mkdir -p config/local
-chmod 700 config/local
-cp config/deployment/robot.example.json config/local/my-robot.json
-cp config/deployment/models/python.example.json config/local/my-model.json
-chmod 600 config/local/my-robot.json config/local/my-model.json
+bash embodit.sh recipe-compose config/local/robot.minimal.json config/local/model.minimal.json \
+  --output config/local/session.recipe.json
+bash embodit.sh recipe-validate config/local/session.recipe.json
 ```
 
-Committed templates contain documentation-only network addresses and
-`/path/to/...` placeholders. Replace every host, SSH setting, ROS interface,
-work directory, checkpoint, observation mapping, action dimension, lifecycle
-operation, and physical limit. Never run a template unchanged on hardware.
+Use **Setup** to load the model alone, then **Offline evaluation** to test a recorded frame.
+**Control** groups scheduling and poses. A paused browser preview leaves the deployment running.
+Follow the [deployment guide](docs/deployment/README.md) for hardware tests. Live requires a successful Dry Run.
+The CLI also requires the one-time phrase within 60 seconds.
 
-Compose and validate a Recipe:
+Only LeRobot and StarVLA use Git submodules. OpenPI, OpenVLA-OFT and LingBot-VLA are source snapshots.
+See [model sources](third_party/README.md) for setup and licenses. Model weights are supplied separately.
 
-```bash
-export ROBOT_SSH_PASSWORD='<robot-password>'
+## Linux / WSL service commands
 
-bash embodit.sh recipe-compose \
-  config/local/my-robot.json \
-  config/local/my-model.json \
-  --output /tmp/my-deployment.json
+Run each command as `bash embodit.sh <command>`.
 
-bash embodit.sh recipe-validate /tmp/my-deployment.json
-bash embodit.sh recipe-run /tmp/my-deployment.json --mode dry_run
-```
-
-`recipe-run --mode live` can send real actions. It requires an interactive
-terminal, always starts in Dry Run, and requires the server-issued one-time
-phrase within 60 seconds before promotion to Live. Use it only after read-only
-preflight, model preparation, action-shape/limit verification, and an independent
-hardware safety rehearsal. The complete procedure is in the
-[deployment guide](docs/deployment/README.md).
-
-## Security and privacy
-
-- The service has no built-in TLS or multi-user RBAC. Keep it on localhost or a
-  trusted private network. Never expose its HTTP port directly to the public
-  Internet; use an authenticated TLS reverse proxy or an SSH tunnel when remote
-  access is necessary.
-- On localhost, `DATA_ROOT` is an initial browser location, not a security
-  boundary. Non-loopback listeners automatically enable path confinement unless
-  explicitly overridden.
-- Anyone holding the bearer token can use data and deployment APIs. Protect
-  `.embodit/token`, rotate `EMBODY_TOKEN` after suspected disclosure, and treat
-  `.embodit/`, `.embodit_cache/`, logs, reports, and Recipes as sensitive.
-- The core workspace contains no analytics or automatic cloud upload. During
-  deployment, observations, images, state, and prompts are sent to the selected
-  model host through the configured connection.
-- Recipes, custom Python adapters/providers, checkpoints, submodules, datasets,
-  and native media parsers must be treated as trusted inputs and run with least
-  privilege.
-
-Read [SECURITY.md](SECURITY.md) before LAN access or robot deployment.
-
-## Documentation
-
-| Document | Scope |
+| Command | Purpose |
 |---|---|
-| [Data guide](docs/data/README.md) | Formats, review, labels, QC, conversion, merge, jobs, and cleanup |
-| [Deployment guide](docs/deployment/README.md) | Robot/Model Config fields, Recipe lifecycle, safety, offline evaluation, Dry Run, and Live |
-| [Third-party components](third_party/README.md) | Pinned model-provider integrations, ownership, and license boundaries |
-| [Contributing](CONTRIBUTING.md) | Development setup, checks, and pull-request expectations |
-| [Security policy](SECURITY.md) | Supported versions, reporting, threat model, and robot safety |
-| [Changelog](CHANGELOG.md) | Release-level changes |
+| `setup` | Install core dependencies without starting the service |
+| `status`, `logs 100`, `logs -f` | Inspect service status, recent logs or live logs |
+| `restart [DATA_ROOT]`, `stop` | Restart or stop the web service |
+| `clean --expired --dry-run` | Preview cleanup. Stop the service before deleting files. `--all` also removes job history and QC reports |
+| `recipe-run FILE --mode dry_run`, `recipe-stop FILE` | Start and monitor a deployment or stop its managed services |
+| `help` | Show command options |
 
-## Development
+## Linux / WSL environment
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, module boundaries,
-the complete validation matrix, and pull-request expectations.
+| Variable | Default or purpose |
+|---|---|
+| `EMBODY_ROOT` | Initial directory when the path is omitted, defaulting to the current directory |
+| `EMBODY_HOST`, `EMBODY_PORT`, `EMBODY_PUBLIC_HOST` | Listen on `127.0.0.1:8765` and display `localhost` in the URL |
+| `EMBODY_TOKEN` | Generated and persisted unless supplied |
+| `EMBODIT_SANDBOX` | `1` confines data paths to the chosen root. The launcher enables it by default for non-loopback listeners |
+| `EMBODIT_PYPI_MIRROR`, `EMBODY_PROXY` | Optional package index (`tsinghua`, `official` or a trusted Simple Index URL) and HTTP(S) proxy |
+| `EMBODIT_STATE_DIR`, `EMBODIT_CACHE_DIR` | Service state in `.embodit/` and caches, jobs, reports and deployment state in `.embodit_cache/` |
+| `EMBODIT_OUTPUT_DIR`, `EMBODIT_REVIEW_CONFIG` | Recordings and poses under `outputs/`, review reasons in `config/data/review.json` |
 
-## License and third-party software
+## Security and licensing
 
-Embodit-owned source is licensed under the [MIT License](LICENSE). Git
-submodules, model weights, checkpoints, datasets, FFmpeg builds, and other
-third-party assets retain their own licenses and usage terms. Embodit does not
-redistribute provider checkpoints. Review
-[third_party/README.md](third_party/README.md) and the license attached to every
-asset before use or redistribution.
+On localhost, the starting directory alone does not restrict file access. The service uses plain HTTP.
+Keep it off the public internet and protect local configs, logs and reports. Deployment can send observations and prompts to the model host.
+Read [SECURITY.md](SECURITY.md) before remote access or robot deployment.
+
+[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE) for Embodit code. Third-party assets retain their own terms.

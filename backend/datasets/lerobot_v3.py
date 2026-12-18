@@ -1,9 +1,10 @@
-"""LeRobot v3 adapter wrapping the migrated demo backend."""
+"""LeRobot v3 dataset adapter."""
 
 from __future__ import annotations
 
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -11,11 +12,32 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from compat import replace_file
+
 from . import lerobot_v3_lib as lib
 from . import media
 from .base import DatasetAdapter, DatasetWriter
-from .path_safety import resolve_inside, validate_camera_key
+from .path_safety import resolve_inside, staging_directory, validate_camera_key
 from .view import FORMAT_LEROBOT_V3, CameraRef, DatasetView, EpisodeView
+
+
+@lru_cache(maxsize=4)
+def _parquet_shard(path: Path, _version: tuple[int, int, int]):
+    """Reuse Arrow's footer metadata, never signal arrays, across adjacent episodes."""
+    import pyarrow.dataset as ds
+
+    return ds.dataset(path, format="parquet")
+
+
+def _shard_index(table: pa.Table) -> dict[int, tuple[int, int]]:
+    if not set(lib.SHARD_COLUMNS).issubset(table.column_names):
+        return {}
+    indices, chunks, files = (table[name].to_pylist() for name in lib.SHARD_COLUMNS)
+    return {
+        int(index): (int(chunk), int(file))
+        for index, chunk, file in zip(indices, chunks, files)
+        if chunk is not None and file is not None
+    }
 
 
 class LeRobotV3Adapter(DatasetAdapter):
@@ -24,7 +46,7 @@ class LeRobotV3Adapter(DatasetAdapter):
     def __init__(self, path: Path):
         super().__init__(path)
         self._info_cache: dict[str, Any] | None = None
-        self._episode_meta_cache: dict[int, dict[str, Any]] | None = None
+        self._shard_index: dict[int, tuple[int, int]] | None = None
 
     @classmethod
     def detect(cls, path: Path) -> bool:
@@ -38,7 +60,12 @@ class LeRobotV3Adapter(DatasetAdapter):
         return str(info.get("codebase_version", "")) in {"v3.0", "v3"}
 
     def inspect(self) -> DatasetView:
-        raw = lib.inspect_dataset(self.path)
+        # Re-check the layout and symlink boundaries on an explicit reinspection.
+        info = lib.validate_dataset(self.path)
+        table = lib.read_episode_summary(info)
+        raw = lib.inspect_episodes(info, table)
+        self._info_cache = info
+        self._shard_index = _shard_index(table)
         episodes: list[EpisodeView] = []
         for item in raw["episodes"]:
             cameras = {
@@ -80,35 +107,25 @@ class LeRobotV3Adapter(DatasetAdapter):
             self._info_cache = lib.validate_dataset(self.path)
         return self._info_cache
 
-    def _episode_meta(self) -> dict[int, dict[str, Any]]:
-        """episode_index → episode meta row (data/chunk_index, data/file_index, …)."""
-        if self._episode_meta_cache is None:
-            info = self._validated_info()
-            table = pq.read_table(info["_episode_files"])
-            rows = table.to_pylist()
-            self._episode_meta_cache = {int(row["episode_index"]): row for row in rows}
-        return self._episode_meta_cache
-
     def _data_files_for_episode(self, episode_index: int) -> list[Path]:
         """Locate the parquet shard(s) holding one episode via meta indices."""
         info = self._validated_info()
-        meta = self._episode_meta().get(episode_index)
         data_path_tpl = str(info.get("data_path") or "")
-        if meta is not None and data_path_tpl and "data/chunk_index" in meta and "data/file_index" in meta:
+        if not data_path_tpl:
+            return info["_data_files"]
+        if self._shard_index is None:
+            self._shard_index = _shard_index(lib.read_episode_summary(info, index_only=True))
+        shard = self._shard_index.get(episode_index)
+        if shard is not None:
             root = Path(info["_root"])
             candidate = resolve_inside(
                 root,
-                root
-                / lib.format_data_path(
-                    data_path_tpl,
-                    int(meta["data/chunk_index"]),
-                    int(meta["data/file_index"]),
-                ),
+                root / lib.format_data_path(data_path_tpl, *shard),
                 what="data shard",
             )
             if candidate.is_file():
                 return [candidate]
-        return list(info["_data_files"])
+        return info["_data_files"]
 
     @staticmethod
     def _wanted_column(column: str, keys: list[str] | None) -> bool:
@@ -121,34 +138,34 @@ class LeRobotV3Adapter(DatasetAdapter):
         return column in keys or any(column.startswith(k) for k in keys)
 
     def get_timeseries(self, episode_index: int, keys: list[str] | None = None) -> dict[str, np.ndarray]:
-        import pyarrow.compute as pc
+        import pyarrow.dataset as ds
 
         from . import tabular
 
-        result: dict[str, np.ndarray] = {}
+        parts: dict[str, list[np.ndarray]] = {}
         for data_file in self._data_files_for_episode(episode_index):
-            parquet = pq.ParquetFile(data_file)
-            schema_names = parquet.schema_arrow.names
+            stat = data_file.stat()
+            parquet = _parquet_shard(data_file, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
+            schema_names = parquet.schema.names
             if "episode_index" not in schema_names:
                 continue
             columns = [name for name in schema_names if self._wanted_column(name, keys)]
             if not columns:
                 continue
-            table = pq.read_table(data_file, columns=["episode_index", *columns])
-            mask = pc.equal(table["episode_index"], episode_index)
-            if not pc.any(mask).as_py():
+            # Let Parquet skip unrelated row groups before decoding signal columns.
+            table = parquet.to_table(columns=columns, filter=ds.field("episode_index") == episode_index)
+            if not table.num_rows:
                 continue
-            table = table.filter(mask)
             for column in columns:
                 try:
                     values = tabular.column_to_ndarray(table[column])
                 except (TypeError, ValueError, pa.ArrowInvalid):
                     continue
-                if column in result:
-                    result[column] = np.concatenate([result[column], values], axis=0)
-                else:
-                    result[column] = values
-        return result
+                parts.setdefault(column, []).append(values)
+        return {
+            key: arrays[0] if len(arrays) == 1 else np.concatenate(arrays, axis=0)
+            for key, arrays in parts.items()
+        }
 
     def export_subset(
         self,
@@ -157,16 +174,7 @@ class LeRobotV3Adapter(DatasetAdapter):
         media_mode: str = "hardlink",
         mapping: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        import os
-        import tempfile
-
-        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as handle:
-            json.dump({"episodes": episode_indices}, handle)
-            selection = Path(handle.name)
-        try:
-            return lib.create_dataset(self.path, output, selection, media_mode)
-        finally:
-            selection.unlink(missing_ok=True)
+        return lib.create_subset(self.path, output, episode_indices, media_mode)
 
 
 class LeRobotV3Writer(DatasetWriter):
@@ -185,7 +193,6 @@ class LeRobotV3Writer(DatasetWriter):
         written incrementally so peak memory stays at one episode.
         """
         import shutil
-        import tempfile
         from datetime import datetime, timezone
 
         from . import stats as stats_mod
@@ -197,7 +204,7 @@ class LeRobotV3Writer(DatasetWriter):
         mapping = mapping or {}
         fps = float(meta.get("fps") or mapping.get("fps") or 30.0)
         media_mode = str(mapping.get("media_mode") or "hardlink")
-        temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.building-", dir=output.parent))
+        temporary = staging_directory(output)
         data_writer: pq.ParquetWriter | None = None
         try:
             episode_meta_rows: list[dict[str, Any]] = []
@@ -363,7 +370,7 @@ class LeRobotV3Writer(DatasetWriter):
                 for idx, task in enumerate(tasks):
                     handle.write(json.dumps({"task_index": idx, "task": task}, ensure_ascii=False) + "\n")
 
-            os.replace(temporary, output)
+            replace_file(temporary, output)
             return {
                 "output": str(output),
                 "totalEpisodes": len(episode_meta_rows),
