@@ -3,6 +3,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from deploy.assets.model_adapters import LeRobotAdapter, OpenPIAdapter, StarVLAAdapter, native_observation
@@ -27,7 +28,8 @@ def test_native_observation_decodes_ros_rgb_image() -> None:
     assert image.tolist() == [[[255, 0, 0], [0, 255, 0]]]
 
 
-def test_openpi_adapter_loads_and_predicts_from_checkpoint(monkeypatch) -> None:
+@pytest.mark.parametrize("tolerance", [1.0, 2.0])
+def test_openpi_adapter_loads_and_predicts_from_checkpoint(monkeypatch, tolerance) -> None:
     @dataclasses.dataclass(frozen=True)
     class ModelConfig:
         action_horizon: int = 10
@@ -60,7 +62,10 @@ def test_openpi_adapter_loads_and_predicts_from_checkpoint(monkeypatch) -> None:
     _module(monkeypatch, "openpi.training", config=training_config)
 
     adapter = OpenPIAdapter()
-    adapter.load("/root/checkpoints/pi0_droid/10000", action_horizon=50)
+    adapter.load(
+        "/root/checkpoints/pi0_droid/10000", action_horizon=50, astribot_gripper_zero_tolerance=tolerance
+    )
+    assert adapter.astribot_gripper_zero_tolerance == tolerance
     actions = adapter.predict({"state": [0.1, 0.2]})
     assert adapter.specification["config_name"] == "pi0_droid"
     assert adapter.specification["action_horizon"] == 50
@@ -228,32 +233,54 @@ def test_starvla_adapter_uses_official_policy_wrapper(monkeypatch) -> None:
     assert actions.tolist() == [[0.2, 0.3]]
 
 
-def test_openpi_gripper_zeroing_is_bounded_and_preserves_safety():
-    import pytest
+@pytest.mark.parametrize("tolerance", [1.0, 2.0])
+def test_openpi_gripper_zeroing_is_bounded_and_preserves_safety(tolerance):
     from deploy.assets.python_robot_client import validate_action, ActionSafetyError
+
     raw = np.zeros((4, 16))
     raw[:, 0] = -0.3
-    raw[:, 7] = [-1.0, -0.77, -0.001, 0.2]
-    raw[:, 15] = [-1.001, 101.0, 0.0, 50.0]
+    raw[:, 7] = [-tolerance, -0.77 * tolerance, -0.001, 0.2]
+    raw[:, 15] = [-tolerance - 0.001, 101.0, 0.0, 50.0]
     adapter = OpenPIAdapter()
     adapter.policy = SimpleNamespace(infer=lambda obs: {"actions": raw})
     adapter.observation_map = None
     adapter.image_preprocessing = None
     adapter.clamp_astribot_gripper_min_to_zero = True
-    adapter.astribot_gripper_zero_tolerance = 1.0
+    adapter.astribot_gripper_zero_tolerance = tolerance
     result = adapter.predict({})
-    np.testing.assert_array_equal(result[:, 7], [0, 0, 0, .2])
+    np.testing.assert_array_equal(result[:, 7], [0, 0, 0, 0.2])
     np.testing.assert_array_equal(result[:, 15], raw[:, 15])
     np.testing.assert_array_equal(result[:, 0], raw[:, 0])
-    assert raw[0, 7] == -1.0
-    config = {"width":16,"horizon":1,"minimum":[-3]*16,"maximum":[3]*16,"max_step":[.2]*16,"numerical_tolerance":[0]*16}
-    for i in (7,15):
-        config["minimum"][i]=0; config["maximum"][i]=100; config["max_step"][i]=100; config["numerical_tolerance"][i]=.5
+    assert raw[0, 7] == -tolerance
+    config = {
+        "width": 16,
+        "horizon": 1,
+        "minimum": [-3] * 16,
+        "maximum": [3] * 16,
+        "max_step": [0.2] * 16,
+        "numerical_tolerance": [0] * 16,
+    }
+    for i in (7, 15):
+        config["minimum"][i] = 0
+        config["maximum"][i] = 100
+        config["max_step"][i] = 100
+        config["numerical_tolerance"][i] = 0.5
     for row in result[:2]:
-        with pytest.raises(ActionSafetyError): validate_action([row.tolist()],config,row.tolist())
-    safe = np.zeros(16); safe[0]=4
-    with pytest.raises(ActionSafetyError): validate_action([safe.tolist()],config,[0]*16)
-    safe[0]=.3
-    with pytest.raises(ActionSafetyError): validate_action([safe.tolist()],config,[0]*16)
-    raw[0,7] = np.nan
-    with pytest.raises(ValueError): adapter.predict({})
+        with pytest.raises(ActionSafetyError):
+            validate_action([row.tolist()], config, row.tolist())
+    safe = np.zeros(16)
+    safe[0] = 4
+    with pytest.raises(ActionSafetyError):
+        validate_action([safe.tolist()], config, [0] * 16)
+    safe[0] = 0.3
+    with pytest.raises(ActionSafetyError):
+        validate_action([safe.tolist()], config, [0] * 16)
+    raw[0, 7] = np.nan
+    with pytest.raises(ValueError):
+        adapter.predict({})
+
+
+@pytest.mark.parametrize("limit", [2.01, float("inf"), 0, -1, True])
+def test_openpi_rejects_invalid_gripper_tolerance(limit):
+    with pytest.raises(ValueError, match="astribot_gripper_zero_tolerance"):
+        OpenPIAdapter().load("/unused", astribot_gripper_zero_tolerance=limit)

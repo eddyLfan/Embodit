@@ -220,8 +220,8 @@ class OpenPIAdapter:
         if (isinstance(astribot_gripper_zero_tolerance, bool)
             or not isinstance(astribot_gripper_zero_tolerance, (int, float))
             or not math.isfinite(astribot_gripper_zero_tolerance)
-            or not 0 < astribot_gripper_zero_tolerance <= 1.0):
-            raise ValueError("astribot_gripper_zero_tolerance must be in (0, 1] raw gripper units")
+            or not 0 < astribot_gripper_zero_tolerance <= 2.0):
+            raise ValueError("astribot_gripper_zero_tolerance must be in (0, 2] raw gripper units")
         self.astribot_gripper_zero_tolerance = float(astribot_gripper_zero_tolerance)
         self.clamp_astribot_gripper_min_to_zero = clamp_astribot_gripper_min_to_zero
         _add_source_path(source_path)

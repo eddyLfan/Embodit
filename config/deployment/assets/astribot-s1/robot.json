@@ -82,7 +82,7 @@
           "source_file": "/path/to/Embodit/config/deployment/assets/astribot-s1/astribot_s1.py",
           "python_executable": "python3",
           "config": {
-            "rate_hz": 30,
+            "rate_hz": 250,
             "high_control_rights": false,
             "control_way": "filter",
             "part_attributes": ["arm_left_name", "effector_left_name", "arm_right_name", "effector_right_name"],

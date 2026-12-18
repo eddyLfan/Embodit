@@ -12,7 +12,8 @@ class RobotAdapter:
         from core.astribot_api.astribot_client import Astribot
 
         self.config = config
-        self.rate_hz = float(config.get("rate_hz", 30))
+        # SDK/filter updates are independent of the model action timeline.
+        self.rate_hz = float(config.get("rate_hz", 250))
         self.robot = Astribot(
             freq=self.rate_hz,
             high_control_rights=bool(config.get("high_control_rights", False)),
