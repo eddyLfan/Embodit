@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import importlib
+import http.client
 import json
 import math
 import os
@@ -809,6 +810,53 @@ class ModelClient:
         self.sequence = 0
         self.episode_id = uuid.uuid4().hex
         self.last_metrics: dict[str, Any] = {}
+        self._connection: http.client.HTTPConnection | http.client.HTTPSConnection | None = None
+        self._connection_key: tuple[str, str, int] | None = None
+
+    def _close_connection(self) -> None:
+        if self._connection is not None:
+            try:
+                self._connection.close()
+            except OSError:
+                pass
+        self._connection = None
+        self._connection_key = None
+
+    def _request(self, endpoint: str, body: bytes, timeout: float, maximum: int) -> tuple[dict[str, Any], int]:
+        parsed = urllib.parse.urlsplit(endpoint)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("模型 endpoint 必须是 HTTP 或 HTTPS 地址")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        key = (parsed.scheme, parsed.hostname, port)
+        if self._connection is None or self._connection_key != key:
+            self._close_connection()
+            connection_type = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+            self._connection = connection_type(parsed.hostname, port, timeout=timeout)
+            self._connection_key = key
+        assert self._connection is not None
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        try:
+            self._connection.timeout = timeout
+            self._connection.request(
+                "POST", path, body,
+                {"Content-Type": "application/json", "Accept": "application/json", "Connection": "keep-alive"},
+            )
+            response = self._connection.getresponse()
+            payload = response.read(maximum + 1)
+            if response.status != 200:
+                detail = payload.decode("utf-8", errors="replace")[-1000:]
+                raise RuntimeError(f"模型 HTTP {response.status}: {detail}")
+            if len(payload) > maximum:
+                raise ValueError("模型响应超过 maximum_response_bytes")
+            result = json.loads(payload)
+            if not isinstance(result, dict):
+                raise RuntimeError("模型响应必须是对象")
+            return result, len(payload)
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError):
+            self._close_connection()
+            raise
 
     def infer(self, observations: dict[str, Any]) -> tuple[Any, float]:
         endpoint = self.config["endpoint"].rstrip("/") + self.config.get("infer_path", "/infer")
@@ -828,31 +876,25 @@ class ModelClient:
         ).encode("utf-8")
         serialization_ms = (time.perf_counter() - serialization_started) * 1000
         self.sequence += 1
-        request = urllib.request.Request(
-            endpoint,
-            data=body,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-        )
         started = time.perf_counter()
         try:
-            with urllib.request.urlopen(request, timeout=float(self.config.get("timeout_s", 120))) as response:
-                maximum = int(self.config.get("maximum_response_bytes", 10_000_000))
-                payload = response.read(maximum + 1)
-                if len(payload) > maximum:
-                    raise ValueError("模型响应超过 maximum_response_bytes")
-                decode_started = time.perf_counter()
-                result = json.loads(payload)
-                response_decode_ms = (time.perf_counter() - decode_started) * 1000
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")[-1000:]
-            raise RuntimeError(f"模型 HTTP {error.code}: {detail}") from error
+            maximum = int(self.config.get("maximum_response_bytes", 10_000_000))
+            decode_started = time.perf_counter()
+            result, response_bytes = self._request(
+                endpoint, body, float(self.config.get("timeout_s", 120)), maximum
+            )
+            response_decode_ms = (time.perf_counter() - decode_started) * 1000
+        except (urllib.error.HTTPError, OSError, http.client.HTTPException, ValueError, RuntimeError) as error:
+            if isinstance(error, (OSError, http.client.HTTPException)):
+                raise RuntimeError(f"模型连接失败：{error}") from error
+            raise
         latency_ms = (time.perf_counter() - started) * 1000
         self.last_metrics = {
             "requestSerializationMs": serialization_ms,
             "modelRoundTripMs": latency_ms,
             "responseDecodeMs": response_decode_ms,
             "requestBytes": len(body),
-            "responseBytes": len(payload),
+            "responseBytes": response_bytes,
         }
         if not isinstance(result, dict):
             raise RuntimeError("模型响应必须是对象")
@@ -1030,23 +1072,28 @@ def run(config: dict[str, Any]) -> None:
     adapter = None
     preview_publisher: LivePreviewPublisher | None = None
     observation_lock = threading.Lock()
+    latest_observation_lock = threading.Lock()
+    latest_observation: dict[str, Any] | None = None
     dry_run_source = str(config.get("dry_run_observation_source", "synthetic"))
     observation_latency_ms = 0.0
 
     def observe(current_adapter: Any) -> tuple[dict[str, Any], float]:
+        nonlocal latest_observation
         started = time.perf_counter()
         with observation_lock:
             result = call_with_timeout(current_adapter.observe, watchdog_timeout_s, "observe()")
         latency = (time.perf_counter() - started) * 1000
         if not isinstance(result, dict):
             raise TypeError("Robot Adapter observe() 必须返回对象")
+        with latest_observation_lock:
+            latest_observation = result
         return result, latency
 
-    def observe_preview(current_adapter: Any) -> dict[str, Any]:
-        with observation_lock:
-            result = current_adapter.observe()
-        if not isinstance(result, dict):
-            raise TypeError("Robot Adapter observe() 必须返回对象")
+    def latest_preview_observation() -> dict[str, Any]:
+        with latest_observation_lock:
+            result = latest_observation
+        if result is None:
+            raise RuntimeError("尚未获得机器人观测")
         return mapped_observations(result, config.get("observation_map"))
 
     def model_observations(values: dict[str, Any]) -> dict[str, Any]:
@@ -1072,7 +1119,7 @@ def run(config: dict[str, Any]) -> None:
         if adapter is not None and config.get("preview_status_path"):
             preview_publisher = LivePreviewPublisher(
                 str(config["preview_status_path"]),
-                lambda: observe_preview(adapter),
+                latest_preview_observation,
                 config,
             )
             preview_publisher.start()

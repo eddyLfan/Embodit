@@ -35,6 +35,8 @@ bash embodit.sh forward-command workspace --robot 192.0.2.20
 - Windows 端口冲突时用 `forward-command workspace 9876 --robot 192.0.2.20`。本体 SSH 非标准端口用 `--robot-port`。Linux 转发端口用 `--bridge-port`，须同步修改本体配置 `host.port`。Web 服务端口用 `EMBODY_PORT` 在启动前设置。
 - 两端 sshd 需允许对应的 TCP 转发并保持 `GatewayPorts no`。如出现主机密钥变更，先核实本体身份。多台本体请分配不同的 `host.port`。
 
+转发窗口关闭后，Embodit 会把隧道标记为失败并停止继续执行部署。现场先确认本体处于安全状态，再重新运行生成的 PowerShell 命令。恢复窗口后需要重新执行预检和 Dry Run，不要直接沿用旧的 Live 会话。
+
 ## 3. 先测链路，再接真机
 
 1. 在部署配置页选择本体和 `workspace-probe`，运行连接预检，然后点击“测试推理链路”。预检只检查环境。链路测试临时启动 CPU 服务，让本体发送 10 组合成请求，验证响应和往返耗时。它不会启动 ROS 或控制客户端，输出动作为空。

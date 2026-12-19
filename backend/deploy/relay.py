@@ -24,7 +24,10 @@ class RobotForward:
         self._changed = threading.Condition()
         self._process: subprocess.Popen[bytes] | None = None
         self._state = "inactive"
+        self._return_code: int | None = 0
+        self._probe_error: str | None = None
         self._lines: deque[str] = deque(maxlen=1000)
+        self._stderr_lines: deque[str] = deque(maxlen=1000)
 
     def start(self) -> None:
         t = self.tunnel
@@ -43,12 +46,15 @@ class RobotForward:
                 raise RuntimeError("推理转发已启动")
             process = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, env=env, start_new_session=True,
+                stderr=subprocess.PIPE, env=env, start_new_session=True,
             )
             self._process = process
             self._state = "activating"
+            self._return_code = None
+            self._probe_error = None
             try:
                 threading.Thread(target=self._watch, args=(process,), daemon=True).start()
+                threading.Thread(target=self._watch_stderr, args=(process,), daemon=True).start()
                 if not self._changed.wait_for(
                     lambda: self._state != "activating" or self._process is not process,
                     timeout=t.startup_timeout_s,
@@ -80,6 +86,22 @@ class RobotForward:
                     self._lines.append("本体 SSH 转发已中断")
                     self._close("failed")
 
+    def _watch_stderr(self, process: subprocess.Popen[bytes]) -> None:
+        stream = getattr(process, "stderr", None)
+        if stream is None:
+            return
+        try:
+            while raw := stream.readline(4096):
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if not line:
+                    continue
+                with self._changed:
+                    if process is not self._process:
+                        return
+                    self._stderr_lines.append(line)
+        except (OSError, ValueError):
+            return
+
     def _close(self, state: str) -> None:
         process, self._process = self._process, None
         self._state = state
@@ -87,11 +109,24 @@ class RobotForward:
         if process is not None:
             with suppress(OSError):
                 process.stdin.close()
+            with suppress(OSError, AttributeError):
+                process.stderr.close()
             try:
-                process.wait(timeout=1)
+                self._return_code = process.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait()
+                self._return_code = process.wait()
+        elif state == "inactive":
+            self._return_code = 0
+            self._probe_error = None
+        elif self._return_code is None:
+            self._return_code = 1
+        if state == "failed" and not self._probe_error:
+            self._probe_error = (
+                self._stderr_lines[-1][-500:]
+                if self._stderr_lines
+                else "SSH 转发进程已退出"
+            )
 
     def stop(self) -> None:
         with self._changed:
@@ -100,11 +135,19 @@ class RobotForward:
     def status(self) -> dict[str, Any]:
         with self._changed:
             sub = {"active": "running", "inactive": "dead", "failed": "failed", "activating": "start"}
-            return {"probeOk": True, "returnCode": 0, "ActiveState": self._state,
-                    "SubState": sub[self._state]}
+            state = self._state
+            return {
+                "probeOk": state in {"active", "inactive"},
+                "returnCode": self._return_code,
+                "ActiveState": state,
+                "SubState": sub[state],
+                **({"probeError": self._probe_error} if self._probe_error else {}),
+            }
 
     def logs(self, lines: int = 100) -> dict[str, Any]:
         with self._changed:
             tail = list(self._lines)[-max(1, min(int(lines), 1000)):]
-            return {"component": "tunnel", "unit": "robot-forward", "returnCode": 0,
-                    "stdout": "\n".join(tail), "stderr": "", "lines": tail}
+            return {"component": "tunnel", "unit": "robot-forward", "returnCode": self._return_code,
+                    "stdout": "\n".join(tail),
+                    "stderr": "\n".join(list(self._stderr_lines)[-max(1, min(int(lines), 1000)):]),
+                    "lines": tail}

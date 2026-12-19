@@ -371,6 +371,11 @@ class MyVLA:
 | `monitor_interval_s` | 组件状态轮询，默认 `2` |
 | `component_failure_threshold` | 连续失败多少次确认故障，默认 `3` |
 
+运行时安全策略已经固定为分层处理。普通“停止”是否下电由
+`power_off_on_exit` 决定。启动失败、急停和组件持续故障都会优先执行
+`hold`，随后强制尝试 `power_off`，即使普通停止策略关闭也不会跳过故障回滚。
+推理隧道的状态来自 SSH 进程本身，进程退出会被标记为不健康并进入回滚链路。
+
 ## 8. 只读预检与启动顺序
 
 网页“预检”会实际执行只读检查：
@@ -440,6 +445,7 @@ Web 只会从已就绪且安全检查通过的 Dry Run 发起 Live 切换。CLI 
 - Web 无法访问时在 Linux 查看 `bash embodit.sh status`、`bash embodit.sh logs 100`，核对 Windows 转发进程和端口。
 - 本体离线时检查 Windows 到本体的 SSH 连通性、Linux 的 `host.port`、密钥和本体 systemd 权限。模型和隧道日志在工作台查看，本体 ROS 与 Client 单元可在本体查看 journal。
 - 转发中断时先确认本体安全，再恢复转发，检查残留服务并重做预检和 Dry Run。前台 CLI 用 Ctrl+C 正常停止。`recipe-stop FILE` 用于清理残留本体服务，可触发配置的停止、断电操作。
+- 模型请求使用长连接复用，机器人客户端启动文件会批量上传。若仍出现启动缓慢，优先检查 SSH 往返耗时和本体端 ROS readiness 采样窗口。
 
 ## 内部 HTTP 路由
 

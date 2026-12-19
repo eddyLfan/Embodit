@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import base64
 import json
 import os
 import re
@@ -75,6 +76,34 @@ class RemoteServiceManager:
             f"写入目标文件 {path}",
         )
 
+    def write_files(self, files: list[tuple[str, bytes, int]]) -> None:
+        """Upload a deployment bundle with one SSH round trip.
+
+        Startup used to create one SSH subprocess per generated file. The
+        bundled JSON stays on stdin, and the remote helper writes each file
+        atomically enough for the service to see a complete configuration.
+        """
+        if not files:
+            return
+        payload = json.dumps(
+            [
+                {"path": path, "mode": mode, "data": base64.b64encode(data).decode("ascii")}
+                for path, data, mode in files
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        writer = (
+            "import base64,json,os,sys; "
+            "items=json.load(sys.stdin); "
+            "[(os.makedirs(os.path.dirname(x['path']),exist_ok=True), "
+            "open(x['path'],'wb').write(base64.b64decode(x['data'])), "
+            "os.chmod(x['path'],int(x['mode']))) for x in items]"
+        )
+        require_remote_ok(
+            self.runner.run(["python3", "-c", writer], input_data=payload, timeout=30),
+            "批量写入目标部署文件",
+        )
+
     def unit_name(self, component: str) -> str:
         safe = re.sub(r"[^A-Za-z0-9_.@-]", "-", self.deployment_id)
         return f"embodit-{component}-{safe}.service"
@@ -125,7 +154,10 @@ class RemoteServiceManager:
         wrapper = f"{self.deployment_dir}/{component}.sh"
         script = service_wrapper(spec, environment or {})
         self.write_file(wrapper, script.encode("utf-8"), 0o700)
-        self.stop(component, ignore_errors=True)
+        # A replacement must never start while the previous unit is still
+        # running.  Silent failure here can create two clients competing for
+        # the same robot device.
+        self.stop(component)
         restart = {"no": "no", "on-failure": "on-failure", "always": "always"}[spec.restart]
         command = [
             *self.systemd_run,
@@ -142,7 +174,8 @@ class RemoteServiceManager:
     def stop(self, component: str, *, ignore_errors: bool = False) -> None:
         unit = self.unit_name(component)
         result = self.runner.run([*self.systemctl, "stop", unit], timeout=20)
-        if result.returncode != 0 and not ignore_errors and "not loaded" not in result.stderr.lower():
+        output = f"{result.stderr}\n{result.stdout}".lower()
+        if result.returncode != 0 and not ignore_errors and "not loaded" not in output and "not found" not in output:
             require_remote_ok(result, f"停止 {component}")
         self.runner.run([*self.systemctl, "reset-failed", unit], timeout=10)
         for _ in range(30):
@@ -150,6 +183,9 @@ class RemoteServiceManager:
             if loaded.returncode != 0 or loaded.stdout.strip() in {"", "not-found"}:
                 break
             time.sleep(0.1)
+        else:
+            if not ignore_errors:
+                raise RuntimeError(f"停止 {component} 超时，systemd 单元仍然存在：{unit}")
 
     def request_stop(self, component: str) -> None:
         """Queue a systemd stop without waiting for the unit to unload."""
@@ -352,12 +388,20 @@ class LocalModelManager:
         if self.active(component):
             return {"probeOk": True, "ActiveState": "active", "SubState": "running"}
         code = self.process.returncode if self.process else None
-        return {"probeOk": True, "ActiveState": "inactive", "SubState": "exited", "Result": str(code)}
+        failed = self.process is not None and code not in (None, 0)
+        return {
+            "probeOk": not failed,
+            "ActiveState": "failed" if failed else "inactive",
+            "SubState": "exited",
+            "Result": str(code),
+            **({"probeError": f"模型进程退出，返回码 {code}"} if failed else {}),
+        }
 
     def logs(self, component: str, lines: int = 100) -> dict[str, Any]:
         tail = list(self._lines.copy())[-max(1, min(1000, int(lines))):]
         return {"component": component, "unit": f"local-model-{self.instance_id}",
-                "lines": tail, "stdout": "\n".join(tail), "stderr": "", "returnCode": 0}
+                "lines": tail, "stdout": "\n".join(tail), "stderr": "",
+                "returnCode": self.process.returncode if self.process is not None else 0}
 
     def stop_many(self, components: list[str], *, ignore_errors: bool = False) -> None:
         if "model" in components:

@@ -1541,11 +1541,15 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
         if replay_payload is not None and configured.builtin != "python_adapter":
             raise ValueError("真机 Replay 需要使用通用 Python Adapter")
         command = list(configured.command)
+        pending_files: list[tuple[str, bytes, int]] = []
+
+        def write_file(path: str, payload: bytes, mode: int) -> None:
+            pending_files.append((path, payload, mode))
         if configured.builtin == "ros2_standard":
             remote_script = f"{self.robot_manager.deployment_dir}/ros2_robot_client.py"
             runner_path = f"{self.robot_manager.deployment_dir}/ros2_robot_client.json"
             source = Path(__file__).with_name("assets") / "ros2_robot_client.py"
-            self.robot_manager.write_file(remote_script, source.read_bytes(), 0o700)
+            write_file(remote_script, source.read_bytes(), 0o700)
             client_config = json.loads(json.dumps(configured.config or {}))
             client_config["deployment_id"] = self.recipe.deployment_id
             client_config.setdefault("node_name", "vla_robot_client")
@@ -1557,7 +1561,7 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
                     "timeout_s": 10,
                 },
             )
-            self.robot_manager.write_file(
+            write_file(
                 runner_path,
                 (json.dumps(client_config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
                 0o600,
@@ -1570,7 +1574,7 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
             preview_status_path = f"{self.robot_manager.deployment_dir}/python_robot_client.preview.json"
             runtime_control_path = f"{self.robot_manager.deployment_dir}/python_robot_client.control.json"
             source = Path(__file__).with_name("assets") / "python_robot_client.py"
-            self.robot_manager.write_file(remote_script, source.read_bytes(), 0o700)
+            write_file(remote_script, source.read_bytes(), 0o700)
             client_config = json.loads(json.dumps(configured.config or {}))
             adapter_config = client_config.get("adapter", {})
             source_file = adapter_config.pop("source_file", None)
@@ -1580,7 +1584,7 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
                     raise ValueError(f"Python Robot Adapter source_file 不存在：{local_source}")
                 remote_source_dir = f"{self.robot_manager.deployment_dir}/python_adapter"
                 remote_source = f"{remote_source_dir}/{local_source.name}"
-                self.robot_manager.write_file(remote_source, local_source.read_bytes(), 0o600)
+                write_file(remote_source, local_source.read_bytes(), 0o600)
                 adapter_config["source_path"] = remote_source_dir
             client_config["deployment_id"] = self.recipe.deployment_id
             client_config["status_path"] = status_path
@@ -1592,9 +1596,9 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
                 "timeout_s": min(600.0, float(configured.startup_timeout_s)),
                 "maximum_response_bytes": 10_000_000,
             }
-            self.robot_manager.write_file(status_path, b'{"status":"pending"}\n', 0o600)
-            self.robot_manager.write_file(preview_status_path, b'{"status":"pending"}\n', 0o600)
-            self.robot_manager.write_file(
+            write_file(status_path, b'{"status":"pending"}\n', 0o600)
+            write_file(preview_status_path, b'{"status":"pending"}\n', 0o600)
+            write_file(
                 runtime_control_path,
                 (
                     json.dumps(
@@ -1607,7 +1611,7 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
             )
             with self._lock:
                 self.live_preview = None
-            self.robot_manager.write_file(
+            write_file(
                 runner_path,
                 (json.dumps(client_config, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
                 0o600,
@@ -1616,12 +1620,18 @@ if max(errors, default=0) > tolerance: raise SystemExit('initial pose tolerance 
             command = [python_executable, remote_script, "--config", runner_path]
             if replay_payload is not None:
                 remote_replay = f"{self.robot_manager.deployment_dir}/hardware_replay.json"
-                self.robot_manager.write_file(
+                write_file(
                     remote_replay,
                     (json.dumps(replay_payload, ensure_ascii=False) + "\n").encode("utf-8"),
                     0o600,
                 )
                 command.extend(["--replay-actions", remote_replay])
+        bundle_writer = getattr(self.robot_manager, "write_files", None)
+        if callable(bundle_writer):
+            bundle_writer(pending_files)
+        else:
+            for path, payload, mode in pending_files:
+                self.robot_manager.write_file(path, payload, mode)
         client = configured.model_copy(
             update={
                 "host": self.robot_host_name,
@@ -1973,6 +1983,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
     def _monitor(self) -> None:
         cycle = 0
         failures = {component: 0 for component in self.COMPONENTS}
+        recoveries = {component: 0 for component in self.COMPONENTS}
         interval = float(self.recipe.runtime.monitor_interval_s)
         threshold = int(self.recipe.runtime.component_failure_threshold)
         client_config = self.recipe.robot.client.config or {}
@@ -2004,7 +2015,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
             while not self._stop_requested.is_set() and not self._monitor_stop.wait(interval):
                 if self._maintenance.is_set():
                     continue
-                self._poll_managed_components(failures, threshold)
+                self._poll_managed_components(failures, threshold, recoveries)
                 self._refresh_python_adapter_model_io()
                 cycle += 1
                 if cycle % 5 == 0 and not self._maintenance.is_set():
@@ -2043,7 +2054,13 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 preview_thread.join(timeout=6)
 
 
-    def _poll_managed_components(self, failures: dict[str, int], threshold: int) -> None:
+    def _poll_managed_components(
+        self,
+        failures: dict[str, int],
+        threshold: int,
+        recoveries: dict[str, int] | None = None,
+    ) -> None:
+        recoveries = recoveries if recoveries is not None else {component: 0 for component in self.COMPONENTS}
         for component in self.COMPONENTS:
             if self._maintenance.is_set() or self._stop_requested.is_set():
                 break
@@ -2064,6 +2081,7 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                     "result": observed.get("Result"),
                     "pid": observed.get("MainPID"),
                     "checkedNs": time.time_ns(),
+                    **({"probeError": observed["probeError"]} if observed.get("probeError") else {}),
                 }
             healthy = observed.get("probeOk") and observed.get("ActiveState") == "active"
             if healthy:
@@ -2086,6 +2104,11 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 )
             if failures[component] < threshold:
                 continue
+            if component == "tunnel" and recoveries[component] < 1:
+                recoveries[component] += 1
+                self._recover_tunnel()
+                failures[component] = 0
+                continue
             state = observed.get("ActiveState") or "unknown"
             substate = observed.get("SubState") or "unknown"
             result = observed.get("Result") or "unknown"
@@ -2098,6 +2121,29 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
                 f"受管组件持续异常：{component}（ActiveState={state}, "
                 f"SubState={substate}, Result={result}, 连续 {threshold} 次）"
             )
+
+    def _recover_tunnel(self) -> None:
+        """Reconnect one broken tunnel while keeping the robot in a safe hold."""
+        self._record("tunnel_recovery_started")
+        self._maintenance.set()
+        try:
+            if self.mode == "live":
+                self._run_operation(self.recipe.robot.hold, "隧道恢复前 hold")
+            if self.components.get("client", {}).get("active"):
+                self.robot_manager.stop("client")
+                self.components["client"]["active"] = False
+            self._stop_tunnel()
+            self.components["tunnel"]["active"] = False
+            self._start_tunnel()
+            self._wait_tunnel_health()
+            self._start_client()
+            self._wait_client_health()
+            self._record("tunnel_recovered")
+        except Exception as error:  # noqa: BLE001
+            self._record("tunnel_recovery_failed", reason=str(error))
+            raise RuntimeError(f"推理隧道自动恢复失败：{error}") from error
+        finally:
+            self._maintenance.clear()
 
     def _require_safe_dry_run(self) -> None:
         safety = self.dry_run_safety
@@ -3186,7 +3232,11 @@ else: raise SystemExit('Python Robot Adapter readiness timeout: ' + last)
             except Exception as error:  # noqa: BLE001
                 errors.append(str(error))
             self.components["client"]["active"] = False
-        if self.recipe.runtime.power_off_on_exit and self.components.get("power", {}).get("active"):
+        # A failed startup or emergency stop always attempts to remove power.
+        # Normal user initiated shutdown remains configurable through the
+        # recipe policy.
+        should_power_off = self.recipe.runtime.power_off_on_exit or emergency
+        if should_power_off and self.components.get("power", {}).get("active"):
             try:
                 self._run_operation(self.recipe.robot.power_off, "本体下电")
             except Exception as error:  # noqa: BLE001
