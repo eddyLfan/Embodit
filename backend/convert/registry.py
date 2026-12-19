@@ -32,8 +32,7 @@ def _pair(src: str, dst: str, fidelity: str, notes: list[str] | None = None) -> 
     _MATRIX[(src, dst)] = {"fidelity": fidelity, "notes": notes or []}
 
 
-# Notes are stable keys; the frontend translates them via i18n
-# (convertNote_<key>) so the hint follows the UI language.
+# Notes are stable keys. The Chinese frontend translates them via i18n.
 for _fmt in SUPPORTED_FORMATS:
     _pair(_fmt, _fmt, _FULL, ["sameFormatLossless"])
 

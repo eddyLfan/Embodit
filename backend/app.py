@@ -454,8 +454,7 @@ def build_app(token: str, browse_root: Path, web_root: Path) -> FastAPI:
             return response
         page = (web_root / "index.html").read_text(encoding="utf-8")
         page = page.replace("__LEROBOT_TOKEN__", "")
-        # Inline i18n so language packs load even if /i18n.js route is missing
-        # (e.g. server started before that route existed). index.html is read fresh.
+        # 内嵌中文界面文案，避免静态资源异常时页面无法显示。每次请求重新读取页面。
         i18n_path = web_root / "i18n.js"
         if i18n_path.is_file() and "<!--I18N_INLINE-->" in page:
             page = page.replace(

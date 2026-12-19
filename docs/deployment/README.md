@@ -1,25 +1,24 @@
-# Deployment configuration reference
+# 部署配置参考
 
-**English** · [中文](README.zh-CN.md) · [Startup and forwarding](quickstart.md)
 
-## 1. Runtime
+## 1. 运行环境
 
-Linux manages the local model and deployment sessions. Windows forwards web access and robot SSH over a single OpenSSH connection. The robot runs ROS, the SDK and the control client. Start with the [synthetic link check](quickstart.md). Keep profiles in `config/local/` on the Linux server.
+Linux 服务器管理本地模型和会话，Windows 通过同一条 OpenSSH 连接转发 Web 与本体 SSH。本体运行 ROS、SDK 和控制客户端。首次使用先按[快速指南](quickstart.md)运行合成测试。配置文件统一放在 Linux 的 `config/local/`。
 
-> Configurations and model code can run commands. Power-on and pose initialization may precede Dry Run. Check the site and prepare a physical emergency stop.
+> 配置和模型代码可以执行命令。上电或回初始位可能先于 Dry Run。核对现场条件并准备硬件急停。
 
-## 2. Accounts and ports
+## 2. 账号与端口
 
-| Robot `host` field | Meaning |
+| 本体 `host` 字段 | 含义 |
 |---|---|
-| `connection` / `address` | Fixed at `ssh` and `127.0.0.1`. Both may be omitted |
-| `port` | Reverse listener on Linux, default `2222`, matching `--bridge-port` |
-| `user` / `auth` | Robot login with server credentials. Prefer `key` with `identity_file` or `password_env` with `environment_variable` |
-| `host_key_policy` | `accept-new` records the first key by default, `strict` requires a recorded key, `openssh` uses the Linux user's existing `~/.ssh/known_hosts` |
-| `connect_timeout_s` | SSH timeout, default 8 seconds |
-| `service_manager` | Robot systemd manager, `user` or `system` |
+| `connection` / `address` | 固定 `ssh` 和 `127.0.0.1`，可省略 |
+| `port` | Linux 上的反向转发端口，默认 `2222`，与 `--bridge-port` 一致 |
+| `user` / `auth` | 本体登录名和服务器端凭据。推荐 `key` 的 `identity_file` 或 `password_env` 的 `environment_variable` |
+| `host_key_policy` | 默认 `accept-new` 记录首次密钥，`strict` 要求已有记录，`openssh` 严格使用 Linux 用户的 `~/.ssh/known_hosts` |
+| `connect_timeout_s` | SSH 连接超时，默认 8 秒 |
+| `service_manager` | 本体 systemd 的 `user` 或 `system` |
 
-Omit the top-level model `host`. The model runs as the current Linux user. The local model and inference tunnel belong to the workbench or foreground CLI session.
+模型省略顶层 `host`，自动使用 Linux 当前账号的本地进程。模型进程、推理通道随工作台或前台 CLI 的部署会话关闭。
 
 ```bash
 bash embodit.sh recipe-compose config/local/robot.minimal.json config/local/model.minimal.json \
@@ -27,248 +26,297 @@ bash embodit.sh recipe-compose config/local/robot.minimal.json config/local/mode
 bash embodit.sh recipe-validate config/local/session.recipe.json
 ```
 
-## 3. Robot Config reference
+## 3. 本体 Config 字段
 
-Top-level fields: `version: 1`, `kind: robot`, unique `config_id` (`A-Z/a-z/0-9/_.-`, max 64), display `name`, `host`, `robot`, `tunnel`, and `runtime`.
+顶层：
+
+| 字段 | 写法 |
+|---|---|
+| `version` | 固定 `1` |
+| `kind` | 固定 `robot` |
+| `config_id` | 唯一 ID，`A-Z/a-z/0-9/_.-`，最长 64 |
+| `name` | 页面显示名 |
+| `host` | Windows 转发的 SSH 目标，见第 2 节 |
+| `robot` | ROS、生命周期和 Client |
+| `tunnel` | 本体上的推理入口 |
+| `runtime` | 停止、回滚和监控策略 |
 
 ### 3.1 `robot.ros`
 
-| Field | Value |
-|---|---|
-| `version` | `1` or `2` |
-| `distro` | e.g. `noetic` or `humble` |
-| `setup` | Ordered absolute paths sourced on robot |
-| `domain_id` | ROS2 only, `0..232` |
-| `master_uri` | ROS1 only |
-| `rmw_implementation` | Optional ROS2 RMW |
+| 字段 | 必填 | 写法 |
+|---|---:|---|
+| `version` | 是 | `1` 或 `2` |
+| `distro` | 是 | 如 `noetic`、`humble`；用于记录和诊断 |
+| `setup` | 是 | 本体绝对路径数组，按顺序 `source` |
+| `domain_id` | ROS2 可选 | `0..232`；ROS1 禁止 |
+| `master_uri` | ROS1 可选 | 如 `http://127.0.0.1:11311`；ROS2 禁止 |
+| `rmw_implementation` | ROS2 可选 | 如 `rmw_cyclonedds_cpp` |
 
 ### 3.2 `robot.bringup`
 
-| Field | Value |
-|---|---|
-| `command` | argv array, e.g. `["ros2","launch","pkg","robot.launch.py"]` |
-| `workdir` | Optional absolute robot path |
-| `setup` | Additional absolute setup files |
-| `environment` | Environment object |
-| `startup_timeout_s` | Startup allowance before readiness |
-| `restart` | `no`, `on-failure`, or `always` |
+Bringup 是 systemd 托管命令：
 
-Use `['bash','-lc','...']` explicitly for shell pipelines or redirection.
+| 字段 | 写法 |
+|---|---|
+| `command` | argv 数组，不经过 shell，如 `["ros2","launch","pkg","robot.launch.py"]` |
+| `workdir` | 本体绝对工作目录，可选 |
+| `setup` | 在 `robot.ros.setup` 后额外 source 的绝对路径 |
+| `environment` | 环境变量对象 |
+| `startup_timeout_s` | 进入 readiness 前允许的启动时间 |
+| `restart` | `no`、`on-failure` 或 `always` |
+
+需要管道、重定向或复合 shell 时，显式使用 `["bash","-lc","..."]`。
 
 ### 3.3 `robot.readiness`
 
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `timeout_s` | Overall timeout, default `60` |
-| `interval_s` | Retry interval, default `1` |
-| `nodes` | Required full node names |
-| `topics` | Exact name/type plus rate/freshness |
-| `services` | `{name,type}` entries |
-| `actions` | `{name,type}` entries; unavailable for ROS1 readiness |
+| `timeout_s` | 整体 readiness 超时，默认 `60` |
+| `interval_s` | 重试间隔，默认 `1` |
+| `nodes` | 必须存在的完整节点名 |
+| `topics` | topic 名、精确类型、最低频率和新鲜度 |
+| `services` | `{name,type}` 数组 |
+| `actions` | `{name,type}` 数组；ROS1 不接受，应检查 actionlib topics |
 
-Topic fields are `name`, exact `type`, `minimum_rate_hz` (`0` disables rate check), `sample_seconds` (`>0` and `<=15`), and optional ROS2 `maximum_age_ms`. Do not configure freshness for message types without a header.
+Topic 字段：
 
-### 3.4 Lifecycle operations
-
-`power_on`, `power_off`, `hold`, and `stop` share:
-
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `type` | `none`, `command`, `ros2_service`, or `ros1_service` |
-| `command` | argv for `command` |
-| `name` / `service_type` | Exact ROS service contract |
-| `request` | JSON request; `{}` for empty |
-| `timeout_s` | Operation timeout |
+| `name` | 以 `/` 开头 |
+| `type` | ROS2 如 `sensor_msgs/msg/JointState`；ROS1 如 `sensor_msgs/JointState` |
+| `minimum_rate_hz` | `0` 表示不检查频率 |
+| `sample_seconds` | 采样窗口，`>0` 且 `<=15` |
+| `maximum_age_ms` | ROS2 header 最大年龄；无 header 的类型不要配置 |
 
-`hold` must stop new motion while preserving a safe state. `stop` is the fastest device-defined software stop. Neither replaces a hardware E-stop.
+启动阶段会检查 node、topic/service/action 类型、topic 频率和新鲜度。ROS1 新鲜度只确认收到消息，不计算 header age。
+
+### 3.4 生命周期操作
+
+`power_on`、`power_off`、`hold`、`stop` 使用同一结构：
+
+| 字段 | 写法 |
+|---|---|
+| `type` | `none`、`command`、`ros2_service`、`ros1_service` |
+| `command` | `type=command` 时的 argv |
+| `name` | ROS service 名 |
+| `service_type` | 精确 service 类型 |
+| `request` | 请求 JSON；空请求用 `{}` |
+| `timeout_s` | 调用超时 |
+
+`hold` 应停止新动作并保持安全状态；`stop` 应执行设备定义的最快软件停止。两者不能替代硬件急停。
 
 ### 3.5 `robot.initial_pose`
 
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `type` | `none`, `command`, or `follow_joint_trajectory` |
-| `action` | FollowJointTrajectory action |
-| `command` | argv when type is `command` |
-| `joint_state_topic` | Measured state topic |
-| `joint_names` / `positions` | Equal-length ordered arrays in controller units |
-| `duration_s` | Motion duration |
-| `tolerance` | Maximum measured absolute error |
-| `timeout_s` | Command and measurement timeout |
+| `type` | `none`、`command`、`follow_joint_trajectory` |
+| `action` | FollowJointTrajectory action 名 |
+| `command` | `type=command` 时 argv |
+| `joint_state_topic` | 实测位置 topic，默认 `/joint_states` |
+| `joint_names` | 控制顺序 |
+| `positions` | 与 `joint_names` 等长，使用控制器原生单位 |
+| `duration_s` | 轨迹时长 |
+| `tolerance` | 实测最大绝对误差 |
+| `timeout_s` | 动作和实测确认超时 |
 
-FollowJointTrajectory initial pose is ROS2-only. Example positions are not universal safe values.
+`follow_joint_trajectory` 当前只支持 ROS2。示例位置不是通用安全位姿。
 
 ### 3.6 `robot.client`
 
-| Field | Value |
+通用字段：
+
+| 字段 | 写法 |
 |---|---|
-| `builtin` | `ros2_standard`, `python_adapter`, or omitted with `command` |
-| `config` | Built-in client configuration |
-| `command/workdir/setup/environment` | Custom client process |
-| `startup_timeout_s` | Client readiness timeout |
-| `restart` | Prefer `no` for Live behavior |
-| `health` | `http`, `tcp`, `command`, or `ros_node` check |
+| `builtin` | `ros2_standard`、`python_adapter`，或不填并提供 `command` |
+| `config` | 内置 Client 配置 |
+| `command/workdir/setup/environment` | 自定义 Client 使用 |
+| `startup_timeout_s` | Client readiness 超时 |
+| `restart` | Live 推荐 `no`；编排器会避免故障后自动恢复真实动作 |
+| `health` | `http/tcp/command/ros_node`；内置 Client 通常用状态节点/topic |
 
-For a custom Client, `command/workdir/setup/environment/startup_timeout_s/restart` follow the Bringup rules. Omit `client.host` in a component Config; composition sets it to `robot`.
+自定义 Client 的 `command/workdir/setup/environment/startup_timeout_s/restart` 与 Bringup 写法相同。组件 Config 中的 `client.host` 建议省略，组合时固定为 `robot`。
 
-`health` fields:
+`health` 字段：
 
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `type` | `http`, `tcp`, `command`, or `ros_node` |
-| `url` | Required for `http` |
-| `host` / `port` | TCP target; host defaults to `127.0.0.1`, port is required for `tcp` |
-| `command` | argv required for `command` |
-| `name` | Full node name required for `ros_node` |
-| `startup_timeout_s` | Overall wait; default `60` |
-| `interval_s` | Probe interval; default `1` |
+| `type` | `http`、`tcp`、`command` 或 `ros_node` |
+| `url` | `type=http` 时必填 |
+| `host` / `port` | TCP 目标；`host` 默认 `127.0.0.1`，`port` 在 `type=tcp` 时必填 |
+| `command` | `type=command` 时的 argv |
+| `name` | `type=ros_node` 时的完整节点名 |
+| `startup_timeout_s` | 等待健康的总时长，默认 `60` |
+| `interval_s` | 检查间隔，默认 `1` |
 
-## 4. Standard ROS2 Client
+## 4. 标准 ROS2 Client
 
-Use this when observations are `JointState`, `Image`, or `CompressedImage`, and actions use `FollowJointTrajectory`. See [`../../examples/deployment/ros2_robot_client.example.json`](../../examples/deployment/ros2_robot_client.example.json).
+适用：观测来自 `JointState/Image/CompressedImage`，动作发往 `FollowJointTrajectory`。
 
-| Field | Value |
+最小结构见 [`../../examples/deployment/ros2_robot_client.example.json`](../../examples/deployment/ros2_robot_client.example.json)。主要字段：
+
+| 字段 | 写法 |
 |---|---|
-| `node_name` / `status_topic` | Client identity and status output |
-| `loop_rate_hz` | Inference loop rate |
-| `watchdog_timeout_s` | Complete observe→infer→validate→send deadline |
-| `observation_timeout_s` | Wait for all observations |
-| `maximum_observation_age_ms` | Maximum local receive age |
-| `observations` | Model key → ROS topic/type, plus `joints` for JointState |
+| `node_name` | Client 节点名 |
+| `status_topic` | Embodit 读取的状态 topic |
+| `loop_rate_hz` | 推理循环频率 |
+| `watchdog_timeout_s` | 完整观测→推理→校验→发送的超时 |
+| `observation_timeout_s` | 等待全部观测的超时 |
+| `maximum_observation_age_ms` | 本地接收观测最大年龄 |
+| `observations` | 模型输入 key 到 ROS topic/type 的映射 |
 | `controller.action` | FollowJointTrajectory action |
-| `controller.server_timeout_s` | Action-server timeout |
-| `action.joints` | Model output joint order |
-| `action.horizon` / `rate_hz` | Required rows and trajectory frequency |
-| `action.baseline_observation` | Observation used for first-step validation |
-| `action.limits.minimum/maximum/max_step` | Per-dimension absolute and step limits |
+| `controller.server_timeout_s` | action server 超时 |
+| `action.joints` | 模型动作维度对应的关节顺序 |
+| `action.horizon` | 模型每次必须返回的行数 |
+| `action.rate_hz` | 轨迹点频率 |
+| `action.baseline_observation` | 首步 `max_step` 的基准观测 key |
+| `action.limits.minimum/maximum` | 逐维绝对限位 |
+| `action.limits.max_step` | 第一帧相对实测、后续帧相邻之间的最大变化 |
 
-Model output must be finite `[horizon][joint_count]` values in controller order and units.
+模型输出必须严格是 `[horizon][joint_count]` 的有限数值，维度、顺序和单位与控制器一致。
 
-## 5. Python Robot Adapter
+## 5. 通用 Python Robot Adapter
 
-Use this for a vendor SDK that does not map cleanly to standard ROS actions. Implement:
+适用：厂商 SDK 不适合封装为标准 ROS topic/action。复制 [`../../examples/deployment/python_robot_adapter.py`](../../examples/deployment/python_robot_adapter.py)，实现：
 
 ```python
 class RobotAdapter:
     def __init__(self, config): ...
-    def start(self): ...
-    def observe(self) -> dict: ...
+    def start(self): ...            # Live 前调用，可选
+    def observe(self) -> dict: ...  # 返回模型观测和动作基准
     def apply_action(self, row): ...
-    def stop(self): ...
+    def stop(self): ...             # 暂停/退出/故障调用，可选
 ```
 
-See [adapter source](../../examples/deployment/python_robot_adapter.py) and [client config](../../examples/deployment/python_robot_client.example.json).
+配置模板：[`../../examples/deployment/python_robot_client.example.json`](../../examples/deployment/python_robot_client.example.json)。
 
-### 5.1 Adapter fields
+### 5.1 `config.adapter`
 
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `adapter.entrypoint` | `module:ClassName` |
-| `adapter.source_file` | Absolute `.py` path on Embodit host; uploaded to robot |
-| `adapter.source_path` | Absolute robot path when already installed |
-| `adapter.module_search_paths` | Additional robot import paths |
-| `adapter.python_executable` | Robot Python environment |
-| `adapter.config` | Passed unchanged to constructor |
+| `entrypoint` | `module:ClassName` |
+| `source_file` | Embodit 主机上的单个 `.py` 绝对路径；会上传到本体 |
+| `source_path` | Adapter 已安装在本体时的本体绝对目录 |
+| `module_search_paths` | 本体上的额外 Python import 目录 |
+| `python_executable` | 本体 Python/虚拟环境 |
+| `config` | 原样传给 Adapter 构造函数 |
 
-`source_file` basename must match the entrypoint module.
+`source_file` 文件名必须等于 `entrypoint` 的模块名。`source_file` 和 `source_path` 按实际安装方式选用。
 
-### 5.2 Observations and Dry Run
+### 5.2 观测与 Dry Run
 
-`default_prompt` sets the initial Prompt; `task_prompts` provides up to 1000 choices; `observation_map` renames adapter keys for the model. `dry_run_observation_source` is `synthetic` or `adapter`.
+| 字段 | 写法 |
+|---|---|
+| `default_prompt` | 默认任务 Prompt |
+| `task_prompts` | 页面可选 Prompt，最多 1000 项 |
+| `observation_map` | 将 Adapter 返回 key 改成模型输入 key |
+| `dry_run_observation_source` | `synthetic` 或 `adapter` |
+| `dry_run_observations` | 合成 Dry Run 输入 |
 
-Synthetic vector:
+合成向量：
 
 ```json
 {"$synthetic":"vector","length":6,"value":0}
 ```
 
-Synthetic image:
+合成图像：
 
 ```json
 {"$synthetic":"image","width":224,"height":224,"channels":3,"value":0}
 ```
 
-Synthetic Dry Run does not import the vendor adapter. Adapter-backed Dry Run calls read-only `observe()` but never `apply_action()`.
+`synthetic` 不导入厂商 Adapter，不碰本体；`adapter` 使用真实只读 `observe()`，仍不调用 `apply_action()`。
 
-### 5.3 Action safety
+### 5.3 动作安全 `config.action`
 
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `action.width` | Row width |
-| `action.horizon` | Required output rows |
-| `action.baseline_observation` | Observation key for first-step comparison |
-| `action.minimum/maximum` | Per-dimension absolute limits |
-| `action.max_step` | Per-dimension change limits |
-| `action.initial_max_step` | Optional positive first-step limits, defaulting to `max_step`. Asynchronous control uses the stricter of the two per channel. |
-| `action.max_step_policy` | `enforce` (default) rejects jumps. `warn` reports them and allows the model window to execute if all other checks pass. |
-| `action.numerical_tolerance` | Scalar or per-dimension floating tolerance, not extra range |
+| `width` | 每行动作维度 |
+| `horizon` | 模型返回行数 |
+| `baseline_observation` | Adapter 观测中作为首步基准的 key |
+| `minimum` / `maximum` | 与 `width` 等长的逐维绝对限位 |
+| `max_step` | 与 `width` 等长的逐步变化限位 |
+| `initial_max_step` | 可选的逐维首步限位，各项必须为正，默认使用 `max_step`。异步模式逐维取两者中的较小值。 |
+| `max_step_policy` | 默认 `enforce` 拒绝跳变。`warn` 记录跳变告警，其他检查通过后允许执行对应的模型动作窗口。 |
+| `numerical_tolerance` | 边界浮点容差，标量或逐维数组；不是放宽限位 |
 
-All arrays must match `width`; values must be finite; `minimum < maximum`; `max_step > 0`.
+`minimum < maximum`，`max_step > 0`，所有数值必须有限。限位必须来自设备资料和受控实测。
 
-### 5.4 Scheduling
+### 5.4 调度 `config.control`
 
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `control.rate_hz` / `dry_run_rate_hz` | Live and Dry Run rates |
-| `control.watchdog_timeout_s` | Loop deadline |
-| `control.max_episode_steps` | Optional maximum steps |
-| `control.inference_mode` | `synchronous` or `asynchronous` |
-| `control.action_steps` | Used rows per horizon, `1..horizon` |
-| `control.asynchronous.request_after_steps` | `1..action_steps-1` or `auto` |
-| `control.asynchronous.latency_margin_ms` | Auto-prefetch margin; default `30` |
+| `rate_hz` | Live 下发频率 |
+| `dry_run_rate_hz` | Dry Run 推理频率 |
+| `watchdog_timeout_s` | 单次循环超时 |
+| `max_episode_steps` | 可选最大动作步数 |
+| `inference_mode` | `synchronous` 或 `asynchronous` |
+| `action_steps` | 每个 horizon 实际采用步数，`1..horizon` |
+| `asynchronous.request_after_steps` | `1..action_steps-1` 或 `auto` |
+| `asynchronous.latency_margin_ms` | 自动预取延迟余量，默认 `30` |
 
-Dry Run and Live check the shape and finiteness of the full prediction, then apply absolute and step limits to the execution window. The first window starts from the observed state. Asynchronous Live drops stale rows and compares the next window with the last command sent. The UI shows the first step warning when one occurs.
+Dry Run 和 Live 都对完整预测检查形状和有限值，再对执行窗口检查绝对限位和跳变。首个窗口以观测状态为基准。异步 Live 丢弃过期帧后，以下发的最后一帧为基准检查下一窗口。出现跳变告警时，界面显示首条告警。
 
-Pose return and replay always enforce step limits. Before sending commands, the client checks the interpolated path to the target or replay start against the adapter's reported limits when available. The pose list reloads when its file changes. During an incomplete import the UI can show the last valid list, but pose operations require a readable file.
+回位和回放始终执行跳变检查。下发前，客户端会预检到目标位姿或回放起点的整段插值轨迹，优先采用适配器报告的限位。位姿文件变化时列表自动刷新。导入期间若文件暂时无法解析，界面会保留上次有效列表，待文件可读后再开放位姿操作。
 
-For the [Astribot S1 example](../../config/deployment/assets/astribot-s1/README.md), the SDK submits the latest target at 250 Hz while the action timeline runs at 30 Hz. The OpenPI gripper correction, when enabled, accepts `astribot_gripper_zero_tolerance` in (0, 2] percentage points, default 1. Before Live, use a mock adapter to verify first-step rejection and pose interpolation, then check the measured state, limits and selected action window in Dry Run.
+[Astribot S1 示例](../../config/deployment/assets/astribot-s1/README.md)中的 SDK 以 250 Hz 重复提交最新目标，模型动作按 30 Hz 执行。启用 OpenPI 夹爪归零时，`astribot_gripper_zero_tolerance` 可设为 (0, 2] 个百分点，默认 1。进入 Live 前，先用模拟适配器验证首步拒绝和回位插值，再在 Dry Run 核对实测状态、限位与选中的执行窗口。
 
-### 5.5 Telemetry
+### 5.5 页面观测 `config.telemetry`
 
-`telemetry.cameras` contains up to eight `{key,label}` items. `telemetry.state` and `telemetry.action` may define `label`, dimension `names`, and `units`. `max_image_bytes` defaults to 750 KB and is capped at 5 MB. `history_seconds` and `history_max_points` bound history. Images support JPEG/PNG/WebP and `mono8/rgb8/bgr8/rgba8/bgra8`.
-
-## 6. Model Config reference
-
-Top-level fields:
-
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `version` / `kind` | Fixed to `1` / `model` |
-| `config_id` | Unique ID, at most 64 `A-Z/a-z/0-9/_.-` characters |
-| `name` | Display name |
-| `host` | Omit to use the Linux server |
-| `model` | Provider and managed-process configuration |
-| `endpoint` | Model-listener object containing the following bind/port fields |
-| `endpoint.bind` | Model bind address; normally `127.0.0.1` |
-| `endpoint.port` | Model port; composition maps it to the tunnel destination |
+| `cameras` | 最多 8 项 `{key,label}` |
+| `state` | `{key,label,names,units}` |
+| `action` | `{label,names,units}`；`names` 长度应等于 `width` |
+| `max_image_bytes` | 单图上限，默认 750 KB，最大 5 MB |
+| `history_seconds` | 无图像历史窗口 |
+| `history_max_points` | 历史点数上限 |
 
-### 6.1 Common `model` fields
+支持 JPEG/PNG/WebP 和 `mono8/rgb8/bgr8/rgba8/bgra8` 原始图像。
 
-| Field | Value |
+## 6. 模型 Config 字段
+
+顶层：
+
+| 字段 | 写法 |
 |---|---|
-| `provider` | `python`, `openpi`, `lerobot`, `starvla`, or `external` |
-| `host` | Omit or use `model` in a component Config; composition sets `model` |
-| `command` | argv for `external` only; forbidden for managed providers |
-| `workdir` | Absolute model-host working directory |
-| `setup` | Absolute scripts sourced in order |
-| `environment` | Process environment variables |
-| `health` | `external` only; fields are defined in section 5.6 |
-| `entrypoint` | Required for Python: `module:ClassName` or a factory |
-| `checkpoint` | Host path or provider-supported identifier |
-| `python_executable` | Provider Python environment |
-| `load_method` / `predict_method` | Python method names; defaults `load` / `predict` |
-| `load_kwargs` / `predict_kwargs` | Loader and inference arguments |
-| `action_horizon` | Optional override composed into Robot Client horizon |
-| `maximum_request_bytes` | Default 50 MB |
-| `source_path` | Optional absolute provider source override |
-| `startup_timeout_s` | Must include checkpoint load time |
-| `restart` | Fixed at `no` for the supervised model process |
+| `version` | 固定 `1` |
+| `kind` | 固定 `model` |
+| `config_id` | 唯一 ID，最长 64 |
+| `name` | 页面显示名 |
+| `host` | 省略，使用 Linux 本机 |
+| `model` | Provider、Checkpoint 和进程配置 |
+| `endpoint` | 模型监听对象，由以下 `bind/port` 组成 |
+| `endpoint.bind` | 模型监听地址，默认 `127.0.0.1` |
+| `endpoint.port` | 模型端口；组合时自动写入 tunnel 远端目标 |
 
-Do not set `command` or `health` for managed `python/openpi/lerobot/starvla` providers.
+### 6.1 `model` 通用字段
 
-### 6.2 Custom Python model
+| 字段 | 写法 |
+|---|---|
+| `provider` | `python/openpi/lerobot/starvla/external` |
+| `host` | 组件 Config 中省略或写 `model`；组合时固定为 `model` |
+| `command` | 仅 `external` 使用的 argv；其他 Provider 禁止 |
+| `workdir` | 模型端绝对工作目录 |
+| `setup` | 启动前 source 的绝对路径数组 |
+| `environment` | 如 `CUDA_VISIBLE_DEVICES` |
+| `health` | 仅 `external` 使用，字段与 5.6 节相同 |
+| `entrypoint` | `python` 必填，写 `module:ClassName` 或工厂函数 |
+| `checkpoint` | 模型端路径或 Provider 支持的标识 |
+| `python_executable` | 模型环境 Python |
+| `load_method` / `predict_method` | Python 方法名，默认 `load` / `predict` |
+| `load_kwargs` | 传给加载器 |
+| `predict_kwargs` | 每次推理附加参数 |
+| `action_horizon` | 可选；组合时覆盖本体 Client horizon |
+| `maximum_request_bytes` | 请求体上限，默认 50 MB |
+| `source_path` | 固定 Provider 源码的自定义绝对路径 |
+| `startup_timeout_s` | 包含权重加载时间 |
+| `restart` | 固定 `no`，模型进程由工作台管理 |
 
-Start from the minimal [`my_vla.py`](../../examples/deployment/my_vla.py)
-example, or implement the same contract directly:
+`python/openpi/lerobot/starvla` 的 command、health 由 Embodit 生成，不要手填。
+
+### 6.2 自定义 Python 模型
+
+可从最小示例 [`my_vla.py`](../../examples/deployment/my_vla.py) 开始，或直接实现相同接口：
 
 ```python
 class MyVLA:
@@ -279,137 +327,121 @@ class MyVLA:
         return self.model.predict(observations, **kwargs)
 ```
 
-Set `entrypoint` to `module:ClassName`, or use a factory `create_model(checkpoint, **load_kwargs)`. `load_method` and `predict_method` override method names. Output must be finite `[horizon][width]`. Embodit supplies `/health`, `/infer`, serialization and request limits, then runs the model with the selected service manager.
+`entrypoint` 写成 `module:ClassName`。也可以指向工厂函数 `create_model(checkpoint, **load_kwargs)`。默认方法名是 `load` 和 `predict`，可用 `load_method/predict_method` 修改。
 
-### 6.3 Built-in checkpoint providers
+输入是 Robot Client 生成的字典，二进制图像会被恢复为 bytes。输出必须为有限数值二维数组 `[horizon][width]`。Embodit 提供 `/health`、`/infer`、序列化和大小限制，并按所选方式托管模型。
 
-| Provider | Checkpoint requirement | Typical option |
+### 6.3 OpenPI / LeRobot / StarVLA
+
+| Provider | Checkpoint 要求 | 常用 `load_kwargs` |
 |---|---|---|
-| OpenPI | Official directory normally identifies training config | `load_kwargs.config_name` for renamed/custom checkpoints |
-| LeRobot | Complete `save_pretrained` directory and processors | `observation_map` for special feature names |
-| StarVLA | Model config and normalization statistics beside weights | `load_kwargs.unnorm_key` for multiple domains |
+| `openpi` | 官方目录通常可推断训练 config | 自训练或改名目录设置 `config_name` |
+| `lerobot` | 完整 `save_pretrained` 目录和 processor metadata | 特殊 feature 使用 `observation_map` |
+| `starvla` | 模型配置和归一化统计与权重同目录 | 多归一化域设置 `unnorm_key` |
 
-For built-in OpenPI, LeRobot, and StarVLA providers, `workdir` must point to an
-Embodit checkout containing `third_party/models/<provider>`. Install each provider
-at the pinned source revision.
+对于内置 OpenPI、LeRobot、StarVLA Provider，`workdir` 必须指向包含 `third_party/models/<provider>` 的 Embodit checkout。Provider 环境必须按固定上游提交安装。
 
-### 6.4 External provider
+### 6.4 `external`
 
-Use `external` only for an existing compatible service. Supply `command`, `health`, and runtime environment; the service must implement the internal `/health` and `/infer` contract.
+仅用于已有兼容推理服务。配置 `command`、`health` 和服务环境，且服务必须实现内部 `/health`、`/infer` 契约。普通接入优先使用其他 Provider。
 
-## 7. Tunnel and runtime
+## 7. Tunnel 与 Runtime
 
-Robot `tunnel` fields:
+本体 Config 的 `tunnel`：
 
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `local_bind` / `local_port` | Robot-side endpoint used by Client |
-| `server_alive_interval_s` / `server_alive_count_max` | SSH keepalive policy |
-| `health_path` | Default `/health` |
-| `startup_timeout_s` | Tunnel health timeout |
+| `local_bind` | 本体监听地址，默认 `127.0.0.1` |
+| `local_port` | Robot Client 访问端口 |
+| `server_alive_interval_s` | SSH keepalive 间隔 |
+| `server_alive_count_max` | 最大连续失败数 |
+| `health_path` | 模型健康路径，默认 `/health` |
+| `startup_timeout_s` | 隧道健康超时 |
 
-Composition sets `source_host=robot` and `destination_host=model` and takes the destination from the model `endpoint`. Linux opens the `-R` forward over robot SSH. Both ends bind to loopback.
+组合时固定 `source_host=robot`、`destination_host=model`，从模型 `endpoint` 读取目标端口。工作台通过本体 SSH 建立 `-R` 转发。两端均只监听回环地址。
 
-Runtime fields:
+`runtime`：
 
-| Field | Value |
+| 字段 | 写法 |
 |---|---|
-| `default_mode` | Requested post-start mode, `dry_run` or `live`; `live` never bypasses the Dry Run arming gate |
-| `auto_rollback` | Reverse rollback on startup failure |
-| `stop_model_on_exit` | Fixed at `true`. Disconnect the robot alone to retain the model |
-| `power_off_on_exit` | Call `power_off` on exit |
-| `monitor_interval_s` | Component poll interval; default `2` |
-| `component_failure_threshold` | Consecutive failures before fault; default `3` |
+| `default_mode` | 启动后请求的模式，可为 `dry_run` 或 `live`；`live` 不能绕过 Dry Run 解锁门控 |
+| `auto_rollback` | 启动失败是否逆序回滚 |
+| `stop_model_on_exit` | 固定 `true`，仅断开本体时保留模型 |
+| `power_off_on_exit` | 退出时是否调用 `power_off` |
+| `monitor_interval_s` | 组件状态轮询，默认 `2` |
+| `component_failure_threshold` | 连续失败多少次确认故障，默认 `3` |
 
-## 8. Read-only preflight and startup
+## 8. 只读预检与启动顺序
 
-Preflight checks the schema, host connectivity, users, required tools, model paths and Python. It checks systemd only where configured. For ROS it checks setup and CLI, then graph, types, rates and freshness if ROS is running. A stopped ROS graph produces a warning.
+网页“预检”会实际执行只读检查：
 
-**Preflight cannot verify forwarding permissions.** Use `probe.model.json` to verify the route. Preflight opens no tunnel, starts no services and sends no power or motion commands.
+- Recipe schema；
+- Linux 本机和本体 SSH 连通性、用户和基础命令；
+- 仅对使用 systemd 的主机检查相应服务管理权限；
+- 模型 workdir、Checkpoint/source、Python 可用；
+- ROS setup 和 CLI 可用；
+- ROS 已运行时，检查 graph、类型、频率和新鲜度；未运行时给 warning。
+
+**预检不验证转发权限**。请用 `probe.model.json` 做端到端验证。预检不会上电、创建隧道、启动服务或发送动作。
 
 ```text
-host and service manager
+主机与服务管理方式预检
 → Model Runner + checkpoint
-→ direct model health
-→ inference route and health check
-→ ROS bring-up
+→ 模型直连 health
+→ 推理路径及健康检查
+→ ROS Bringup
 → graph/type/rate/freshness
 → power_on
-→ initial pose + measured tolerance
+→ initial_pose + 实测容差
 → Robot Client
-→ first complete inference
+→ 首次完整推理
 → dry_run
 ```
 
-With `auto_rollback=true`, any failure is recorded and cleaned up in reverse order.
+任何一步失败都会记录原因，并在 `auto_rollback=true` 时逆序清理。
 
-## 9. Offline evaluation, Dry Run, Live, and stop behavior
+## 9. 离线评测、Dry Run、Live 与停止
 
-### 9.1 Offline single-frame evaluation
+### 9.1 离线单帧评测
 
-Offline single-frame evaluation is a model-only check against a recorded dataset.
-Prepare the model and wait until the orchestration reaches `MODEL_READY`; the
-robot observation/control path, ROS bring-up, tunnel, and Robot Client must not be
-connected. Select a dataset episode and frame. Embodit reads that frame's recorded
-state, camera images, and task prompt, sends the observations directly to the
-resident model, and compares the predicted action chunk with the aligned recorded
-action. The result reports per-dimension and overall error metrics.
+离线单帧评测是面向已录制数据集的纯模型检查。先单独准备模型，并等待 Orchestration 进入 `MODEL_READY`；此时本体观测/控制链路、ROS Bringup、Tunnel 和 Robot Client 都不应连接。选择数据集的 Episode 和帧后，Embodit 读取该帧已记录的 state、相机图像和任务 Prompt，直接请求已驻留模型，再将预测动作块与时间对齐后的记录 action 对比，返回逐维和整体误差指标。
 
-This path never powers the robot, reads live robot observations, starts a control
-client, or sends an action. Model inference has a 30-second timeout. Each
-orchestration permits only one offline request at a time (single-flight); a
-concurrent request or an attempt to enter another mode while the request is active
-is rejected.
+该路径不会给本体上电，不会读取真实本体观测，不会启动控制 Client，也绝不会发送动作。单次模型推理超时为 30 秒。每个 Orchestration 一次只允许一个离线请求（single-flight）；并发请求或在请求未结束时切换其他运行模式会被拒绝。
 
-Offline evaluation is not Dry Run or Live:
+离线评测不等于 Dry Run 或 Live：
 
-- Offline single-frame evaluation reads one recorded frame and talks only to a
-  `MODEL_READY` model service.
-- Dry Run runs the configured observation/tunnel/model/action-validation path,
-  potentially using repeated synthetic or read-only adapter observations, but
-  does not send controller/adapter actions.
-- Live connects the robot control path and executes real actions only after all
-  readiness and arming requirements succeed.
+- 离线单帧评测只读取一帧记录数据，且只与 `MODEL_READY` 模型服务交互；
+- Dry Run 运行已配置的观测/Tunnel/模型/动作校验链路，可能持续使用合成观测或只读 Adapter 观测，但不发送控制器/Adapter 动作；
+- Live 连接本体控制链路，并且只在全部 readiness 和解锁要求通过后执行真实动作。
 
-### 9.2 Dry Run-to-Live gate
+### 9.2 Dry Run 到 Live 的解锁门控
 
-Every orchestration starts in Dry Run, including a Recipe whose
-`runtime.default_mode` is `live`. Both the Web UI and CLI may promote it to Live
-only after Dry Run is ready and the latest action safety check passes. The Web
-UI treats the explicit Enter Live click as the transition request and does not
-ask for a second manual phrase. The CLI still requires the exact server-issued
-one-time phrase within its 60-second validity window:
+所有 Orchestration 都从 Dry Run 启动，包括 `runtime.default_mode=live` 的 Recipe。Web 与 CLI 都只能在 Dry Run 就绪且最近动作安全检查通过后提升到 Live。网页将点击“进入 Live”作为明确的切换请求，不再要求额外手工输入短语；CLI 仍要求操作者在 60 秒有效期内原样输入服务端生成的一次性短语：
 
 ```text
-LIVE <deployment_id> <6-character uppercase hexadecimal token>
+LIVE <deployment_id> <6 位大写十六进制 token>
 ```
 
-The Web flow can request Live only from a ready, safety-passing Dry Run. CLI
-`recipe-run --mode live` (and a Recipe default of `live`) requires an interactive
-TTY before starting any service, waits for Dry Run, prints the challenge, and
-reads one exact line.
-An expired or mismatched phrase leaves the orchestration in Dry Run. There is no
-path that bypasses Dry Run to reach Live.
+Web 只会从已就绪且安全检查通过的 Dry Run 发起 Live 切换。CLI 的 `recipe-run --mode live`（以及默认模式为 `live` 的 Recipe）会在启动任何服务前检查交互式 TTY，随后先等待 Dry Run，再打印 Challenge 并读取一整行精确输入。短语过期或不匹配时，Orchestration 保持 Dry Run。系统不存在绕过 Dry Run 直达 Live 的路径。
 
-### 9.3 Runtime behavior
+### 9.3 运行与停止行为
 
-- Dry Run executes observation, tunnel, model, and action validation without sending controller/adapter actions.
-- Live executes real actions only after readiness and the Dry Run arming gate.
-- Pause calls hold and keeps model/observations resident.
-- Disconnect stops Client, ROS, and tunnel but keeps the model.
-- Close also stops the model.
-- Emergency stop prioritizes `robot.stop` without monitor debounce or waiting for the model.
+- `dry_run`：执行观测、隧道、模型和动作校验，不向控制器/Adapter 发送动作；
+- `live`：通过全部 readiness 和 Dry Run 解锁门控后才执行真实动作；
+- 暂停：调用 hold，停止真实动作并保持模型/观测；
+- 断开：停止 Client、ROS 和 tunnel，保留模型；
+- 关闭：同时停止模型；
+- 急停：优先调用 `robot.stop`，不等待模型或监控防抖。
 
-Before normal experiments, test stop, hold, E-stop, Client crash, model timeout, network loss, ROS failure, and power-off at low speed with hardware E-stop reachable.
+软件停止不能替代硬件急停。正式实验前应在低速、可触达急停的环境测试：正常停止、hold、急停、Client 崩溃、模型超时、网络断开、ROS 故障和下电。
 
-## 10. Diagnostics
+## 10. 日志与排查
 
-- For web access check `bash embodit.sh status` and `bash embodit.sh logs 100` on Linux, then the Windows SSH process and ports.
-- For robot access check SSH reachability from Windows, `host.port`, Linux credentials and robot systemd permissions. View model and tunnel logs in the workbench and ROS and Client unit journals on the robot.
-- After network loss verify hardware safety, restore forwarding, check for remaining services and repeat Preflight and Dry Run. Use Ctrl+C to stop a foreground CLI session. Recovery with `recipe-stop FILE` targets remaining robot services and may trigger configured stop or power-off operations.
+- Web 无法访问时在 Linux 查看 `bash embodit.sh status`、`bash embodit.sh logs 100`，核对 Windows 转发进程和端口。
+- 本体离线时检查 Windows 到本体的 SSH 连通性、Linux 的 `host.port`、密钥和本体 systemd 权限。模型和隧道日志在工作台查看，本体 ROS 与 Client 单元可在本体查看 journal。
+- 转发中断时先确认本体安全，再恢复转发，检查残留服务并重做预检和 Dry Run。前台 CLI 用 Ctrl+C 正常停止。`recipe-stop FILE` 用于清理残留本体服务，可触发配置的停止、断电操作。
 
-## Internal HTTP routes
+## 内部 HTTP 路由
 
-The Web UI and `embodit.sh` are the supported operator interfaces. Routes under
-`/api/...` are pre-1.0 implementation details and may change without a
-compatibility guarantee; do not build an external control client against them.
+Web UI 与 `embodit.sh` 是受支持的操作入口。`/api/...` 路由属于 pre-1.0
+内部实现，可能不提供兼容保证；请勿基于这些路由构建外部控制客户端。

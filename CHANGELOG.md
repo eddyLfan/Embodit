@@ -1,45 +1,9 @@
-# Changelog
+# 更新记录
 
-All notable user-visible changes to Embodit are documented here. The project
-follows [Semantic Versioning](https://semver.org/); `0.x` denotes initial development.
+## 未发布
 
-## [Unreleased]
-
-First open-source release candidate.
-
-### Added
-
-- Local workspace for LeRobot v2.1/v3, recognized HDF5 layouts, and MCAP data.
-- Manual review decisions, fixed JSONL label sidecars, automatic QC reports,
-  native-format subsets, cross-format conversion, and strict merge.
-- Composable Robot/Model Configs, Recipe v2 validation, SSH/systemd
-  orchestration, direct local Robot Host execution, ROS readiness, Dry Run,
-  offline single-frame evaluation, Live mode, monitoring, rollback, and software
-  emergency-stop integration.
-- Public Python and dependency-free frontend regression suites with GitHub
-  Actions checks.
-- English/Chinese data and deployment guides, plus contribution, security, and
-  third-party documentation.
-
-### Changed
-
-- Refactored persistent worker state, cancellation, no-overwrite publication,
-  path validation, media handling, dataset payloads, and deployment lifecycle
-  logic for clearer boundaries and lower request-thread overhead.
-- Rebuilt the static Web UI as a compact, responsive light interface with
-  system-native typography and restrained visual hierarchy.
-- Recomputed LeRobot v2.1 subset indices and statistics from emitted samples.
-
-### Fixed
-
-- Prevented stale workers from reviving terminal jobs and tightened cleanup of
-  incomplete staging products.
-- Prevented path traversal and unsafe output/sidecar targeting across data APIs.
-- Hardened offline evaluation concurrency, deployment teardown, action
-  validation, and error recovery.
-
-### Security
-
-- Documented the bearer-token/plain-HTTP trust model, localhost versus LAN path
-  confinement, sensitive state locations, trusted executable configuration,
-  third-party checkpoint boundaries, and independent hardware-safety needs.
+- 统一 Linux 服务器运行 Embodit、模型服务和部署管理。
+- Windows 仅提供浏览器与 OpenSSH 转发。
+- 删除 Windows 服务启动器、远程模型模式和多平台路径分支。
+- 增加本体 SSH 转发、模型本地进程管理和合成推理链路测试。
+- 部署、数据工作台和安全说明统一为中文。

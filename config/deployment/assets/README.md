@@ -1,19 +1,9 @@
-# Deployment configuration assets / 部署配置资产
+# 部署配置资产
 
-Reusable integrations live here, outside the model- and robot-independent core.
-Copy a selected configuration into `config/local/`, replace its placeholders,
-and keep machine-specific settings there. Assets are not automatically activated.
+这里保存可复用的机器人适配器、模型配置和动作映射。资产不会自动启动模型或本体，使用前复制到 Linux 服务器的 `config/local/` 并替换占位值。
 
-可复用接入配置独立于工作台核心。复制需要的配置到 `config/local/`，替换占位值后使用；
-资产目录不会自动启动模型或本体，实际环境配置继续留在被 Git 忽略的 `config/local/`。
+| 资产 | 内容 | 适用范围 |
+|---|---|---|
+| [Astribot S1](astribot-s1/README.md) | SDK 适配器、本体配置、PI0.5、LingBot VLA2 和 OFT 配置 | 16 维双臂、夹爪和三路 RGB 相机 |
 
-| Asset / 资产 | Includes / 内容 | Scope / 适用范围 |
-| --- | --- | --- |
-| [Astribot S1](astribot-s1/README.md) | SDK adapter, robot profile, PI0.5 / LingBot VLA2 / OFT profiles | 16D arms and grippers, three RGB cameras |
-
-For a new model or robot, start with the [minimal configs](../) and the
-[deployment guide](../../../docs/deployment/quickstart.zh-CN.md).
-Each contributed asset should state its observation/action contract, dependencies,
-checkpoint assumptions, and verification scope. Include configuration and small
-integration adapters; exclude weights, vendor SDKs, credentials, private model code,
-personal machine paths, and experiment-specific task prompts or normalization keys. Do not embed a new robot or model into core scheduling.
+新模型或新机器人请从 `config/deployment/` 的最小配置开始。资产必须说明观测和动作契约、依赖、Checkpoint 假设与验证范围。不要提交权重、厂商 SDK、凭据、私有模型代码、个人路径和实验任务参数。

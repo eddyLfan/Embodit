@@ -419,7 +419,6 @@ const collapsedTab = readEffectiveDeclarations(stylesSource, 'body.header-collap
 assert.equal(collapsedTab.height, '28px');
 
 for (const selector of [
-  'body.header-collapsed .lang-switch select',
   'body.header-collapsed .header-toggle',
 ]) {
   assert.equal(

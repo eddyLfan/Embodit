@@ -207,7 +207,6 @@
     qcWorkspace.bind();
     bindReview();
     bindDeployment();
-    bindLanguage();
     initTooltips();
     let deploy = location.hash === '#deploy';
     try { deploy ||= localStorage.getItem('embodit-primary-layer') === 'deploy'; } catch {}
@@ -2171,7 +2170,7 @@
 
   async function recordDeploymentPose() {
     if (state.pollFailures || !state.deploymentSessionId) return;
-    const suggested = `${t('deployPose')} ${new Date().toLocaleTimeString(window.EmbodyI18n?.getLang?.() === 'en' ? 'en-US' : 'zh-CN', { hour12: false })}`;
+    const suggested = `${t('deployPose')} ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
     const name = $('#deploymentPoseName')?.value.trim() || suggested;
     try {
       const snapshot = await api(`/api/deploy/orchestrations/${encodeURIComponent(state.deploymentSessionId)}/poses`, {
@@ -2390,7 +2389,7 @@
 
   function orchestrationLogRows(snapshot) {
     const marker = Number(state.deploymentLogClearMarkers.orchestration || 0);
-    const zh = (window.EmbodyI18n?.getLang?.() || 'zh').startsWith('zh');
+    const zh = true;
     const eventLabels = zh ? {
       created: '会话创建', dry_run_requested: '准备测试', robot_connect_requested: '连接本体',
       robot_observation_ready: '本体就绪', robot_connect_cancelled: '连接取消', robot_connect_failed: '连接失败',
@@ -3289,82 +3288,6 @@
       state.deploymentSnapshot?.trajectoryHistory,
       state.deploymentSnapshot?.runtimeTiming,
     );
-  }
-
-  function bindLanguage() {
-    const select = $('#langSelect');
-    if (!select || select.dataset.bound === '1') return;
-    select.dataset.bound = '1';
-    if (!window.EmbodyI18n) {
-      console.error('[Embodit] i18n failed to load; language switch will not work');
-    }
-    select.value = window.EmbodyI18n?.getLang?.() || 'zh';
-    select.addEventListener('change', () => {
-      if (!window.EmbodyI18n) {
-        showToast('Language pack failed to load. Please hard-refresh the page.', true);
-        return;
-      }
-      window.EmbodyI18n.setLang(select.value);
-    });
-    window.addEventListener('embody:langchange', () => refreshLocalizedUi());
-  }
-
-  function refreshLocalizedUi() {
-    browser.localize();
-    serverStatus($('#serverStatus span').dataset.i18n);
-    renderQuarantineReasonOptions();
-    if (state.dataset) {
-      renderSummary();
-      renderEpisodeList();
-      if (Number.isInteger(state.currentEpisode)) {
-        renderEpisodeHeader();
-        renderLabelPanel();
-        renderQcInlineEvidence();
-        drawTrajectory(state.trajectory, Number($('#timeline').value) || 0);
-      }
-      const toggle = $('#headerToggle');
-      if (toggle) {
-        const collapsed = document.body.classList.contains('header-collapsed');
-        toggle.title = collapsed ? t('expandHeader') : t('collapseHeader');
-        toggle.setAttribute('aria-label', toggle.title);
-      }
-    }
-    operations.localize();
-    qcWorkspace.localize();
-    renderHostCheck();
-    try {
-      if (state.deploymentSnapshot) {
-        state.deploymentModelIoRenderKey = null;
-        renderDeploymentSnapshot(state.deploymentSnapshot);
-      }
-      else {
-        showDeploymentTargets();
-        setDeploymentComponentStatus('#deploymentRobotStatus', 'idle', t('deployConnectionUnchecked'));
-        setDeploymentComponentStatus('#deploymentModelStatus', 'idle', t('deployNotStarted'));
-      }
-      const offlineMetadata = deploymentOfflineMetadata();
-      if (offlineMetadata) {
-        renderDeploymentOfflineEpisodeOptions(offlineMetadata);
-        syncDeploymentOfflineFrame();
-      }
-      if (state.deploymentOfflineResult) {
-        renderDeploymentOfflineResult(state.deploymentOfflineResult);
-        const action = state.deploymentOfflineResult.action || {};
-        $('#deploymentOfflineHint').textContent = t('deployOfflineCompared', {
-          steps: action.comparedHorizon || 0,
-          dimensions: action.names?.length || 0,
-        });
-      }
-      if (state.deploymentOfflineReplay) {
-        renderDeploymentOfflineReplay();
-        pauseDeploymentOfflineReplay();
-        $('#deploymentOfflineHint').textContent = t('deployOfflineReplayReady', {
-          episode: state.deploymentOfflineReplay.episode.episodeIndex,
-          frames: state.deploymentOfflineReplay.totalFrames,
-          fps: formatModelIoValue(state.deploymentOfflineReplay.fps),
-        });
-      }
-    } catch {}
   }
 
   function bindReview() {
@@ -5015,10 +4938,9 @@
     return (Array.isArray(options) ? options : []).flatMap((option) => {
       const id = normalizeQuarantineReason(option?.id);
       const zh = String(option?.label?.zh || '').trim();
-      const en = String(option?.label?.en || zh).trim();
       if (!id || !zh || seen.has(id)) return [];
       seen.add(id);
-      return [{ id, label: { zh, en: en || zh }, enabled: option.enabled !== false }];
+      return [{ id, label: { zh }, enabled: option.enabled !== false }];
     });
   }
 
@@ -5030,7 +4952,6 @@
     const select = $('#quarantineReason');
     if (!select) return;
     const selected = select.value;
-    const lang = window.EmbodyI18n?.getLang?.() || 'zh';
     select.replaceChildren();
     const placeholder = document.createElement('option');
     placeholder.value = '';
@@ -5039,7 +4960,7 @@
     state.quarantineReasonOptions.forEach((reason) => {
       const option = document.createElement('option');
       option.value = reason.id;
-      option.textContent = reason.label[lang] || reason.label.zh || reason.id;
+      option.textContent = reason.label.zh || reason.id;
       option.disabled = !reason.enabled;
       if (!reason.enabled) option.textContent += t('quarantineReasonDisabled');
       select.appendChild(option);
@@ -5058,8 +4979,7 @@
 
   function quarantineReasonLabel(reason) {
     const option = quarantineReasonOption(reason);
-    const lang = window.EmbodyI18n?.getLang?.() || 'zh';
-    return option?.label?.[lang] || option?.label?.zh || reason;
+    return option?.label?.zh || reason;
   }
 
   function getState(index) { return normalizeDecision(state.states[index] || 'review'); }
